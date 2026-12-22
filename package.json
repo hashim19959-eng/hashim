@@ -1,0 +1,8 @@
+{
+  "name": "nile-go-backend",
+  "version": "1.0.0",
+  "description": "Nile Go ride-hailing pilot backend (rider + driver apps, inDrive-style fare negotiation)",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=18" }
+}
