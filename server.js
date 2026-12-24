@@ -548,6 +548,69 @@ function complaintView(c){
     offerPrice: ride.offerPrice != null ? ride.offerPrice : null,
     createdAt: ride.createdAt || null, completedAt: ride.completedAt || null } });
 }
+
+// ---------- admin events feed (هاشم 2026-12-25) ----------
+// «لما الشخص سجل في تطبيق الراكب ما جاني إشعار إلا لما خشيت الإدارة»
+// Derived from timestamps already stored (no new storage): the admin app
+// (open) and its foreground service (closed) poll GET /api/admin/events
+// ?since=<ms> and notify on anything newer. Name/city/type only — no
+// phone/email/photos in the feed.
+const EVENT_CITY_AR = { madani: 'ود مدني', portsudan: 'بورتسودان', khartoum: 'الخرطوم', bahri: 'بحري', omdurman: 'أم درمان' };
+function eventTsMs(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  const t = Date.parse(v || '');
+  return Number.isFinite(t) ? t : 0;
+}
+function adminEventsSince(data, sinceMs, limit) {
+  const cap = Math.max(1, Math.min(200, limit || 100));
+  const cityAr = c => EVENT_CITY_AR[c] || c || 'ود مدني';
+  const events = [];
+  const push = (type, refId, tsMs, name, city, title, body, extra) => {
+    if (!tsMs || tsMs <= sinceMs) return;
+    events.push(Object.assign({ id: type + ':' + refId + ':' + tsMs, type, refId: refId || '',
+      tsMs, ts: new Date(tsMs).toISOString(), name: name || '', city: city || 'madani',
+      cityAr: cityAr(city), title, body }, extra || {}));
+  };
+  (data.users || []).forEach(u => {
+    if (!u) return;
+    if (u.role === 'rider') {
+      push('new_rider', u.id, eventTsMs(u.createdAt), u.name, u.city,
+        'راكب جديد سجل 🎉', 'راكب جديد سجل: ' + (u.name || 'راكب') + ' (' + cityAr(u.city) + ')');
+    } else if (u.role === 'driver') {
+      const ts = eventTsMs(u.applicationSubmittedAt || u.photosSubmittedAt || u.createdAt);
+      push('new_driver_application', u.id, ts, u.name, u.city,
+        'طلب انضمام كابتن جديد 📸', 'كابتن جديد قدم طلب انضمام: ' + (u.name || 'كابتن') + ' (' + cityAr(u.city) + ')');
+    }
+  });
+  (data.rides || []).forEach(r => {
+    if (!r) return;
+    push('new_ride', r.id, eventTsMs(r.createdAt), r.riderName, r.city,
+      'مشوار جديد 🔔', 'مشوار جديد: ' + (r.riderName || 'راكب') + ' — ' + (r.from || '') + ' ← ' + (r.to || '') +
+        (r.offerPrice ? ' بسعر ' + r.offerPrice + ' جنيه' : ''),
+      { from: r.from || '', to: r.to || '', offerPrice: r.offerPrice || null, status: r.status || '' });
+  });
+  (data.topupRequests || []).forEach(r => {
+    if (!r) return;
+    push('topup_request', r.id, eventTsMs(r.createdAt), r.driverName, r.city,
+      'طلب شحن رصيد 💳', 'طلب شحن رصيد جديد: ' + (r.driverName || 'كابتن') + ' — ' + (r.amount || 0) + ' جنيه',
+      { amount: r.amount || 0, status: r.status || '' });
+  });
+  (data.complaints || []).forEach(c => {
+    if (!c) return;
+    push('complaint', c.id, eventTsMs(c.createdAt), c.reporterName, c.city,
+      'شكوى جديدة 📩', 'شكوى جديدة من ' + (c.reporterName || '') + ' على ' + (c.targetName || '') + ': ' + (c.reason || ''),
+      { reason: c.reason || '', status: c.status || '' });
+  });
+  (data.verifications || []).forEach(v => {
+    if (!v) return;
+    push('verification', v.id, eventTsMs(v.createdAtMs || v.createdAt), v.name, v.city,
+      'تأكيد واتساب جديد 💬', 'تأكيد واتساب جديد من ' + (v.name || 'عميل') + (v.role === 'driver' ? ' (كابتن 🛺)' : ' (راكب 🚗)'),
+      { role: v.role || '' });
+  });
+  events.sort((a, b) => a.tsMs - b.tsMs);
+  return events.length > cap ? events.slice(events.length - cap) : events;
+}
+
 const round100 = n => Math.round(n / 100) * 100;
 function fareModel(base) {
   const s = db.settings;
@@ -1131,6 +1194,17 @@ const server = http.createServer(async (req, res) => {
         });
       }
       if (p === '/api/admin/pricing') return send(res, 200, { pricing: adminPricingState() });
+      if (p === '/api/admin/events' && req.method === 'GET') {
+        const raw = url.searchParams.get('since');
+        let sinceMs = Date.now() - 24 * 3600 * 1000;
+        if (raw != null && raw !== '') {
+          sinceMs = /^\d+$/.test(raw) ? Number(raw) : Date.parse(raw);
+          if (!Number.isFinite(sinceMs)) return send(res, 400, { error: 'since لازم تكون وقت صحيح' });
+        }
+        const events = adminEventsSince(db, sinceMs, Number(url.searchParams.get('limit')) || 100);
+        return send(res, 200, { events, since: sinceMs, serverTime: Date.now(),
+          nextSince: events.length ? events[events.length - 1].tsMs : sinceMs });
+      }
       if (p === '/api/admin/verifications' && req.method === 'GET') {
         expireVerifications();
         const list = db.verifications.filter(v => url.searchParams.get('all') === '1' || (v.status === 'pending' && v.expiresAt > Date.now())).slice(-100).reverse()
