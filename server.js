@@ -30,6 +30,13 @@ function defaultSettings() {
     // set these explicitly via /api/admin/settings.
     rickshawFlagfall: 0, economyFlagfall: 0,
     rickshawPerKm: 0, economyPerKm: 0,
+    // Fare calibration vs Tirhal (2026-12-24, هاشم: «فرق بسيط عشان
+    // الكابتن يقبل المشوار بنفس»). Khartoum Airport->Madani 218.4km:
+    // Tirhal gross 1,575,104, captain net ~1.10M after ~30% commission.
+    // Nile Go floor was 1,037,100 (net ~1.006M at 3%). x1.10 on the base
+    // fare -> floor ~1,140,800 (net ~1,106,600, matches Tirhal net) and
+    // opening ~1,597,100 (only ~1.4% above Tirhal gross). Admin-editable.
+    fareCalibration: 1.10,
     commissionCar: 0.03,         // 3% — هاشم's profit from every trip (2026-12-22)
     commissionRickshaw: 0.03,    // 3% — same for rickshaw and economy car
     riderOfferMinFactor: 0.60,   // absolute safety: rider offer >= 60% of opening fare
@@ -139,12 +146,19 @@ function fareParts(cls, s) {
     flagfall: pos(s.economyFlagfall) || 0.68 * s.economyMinFare,
     perKm: pos(s.economyPerKm) || s.petrolPrice * s.economyPerKmFactor };
 }
+function fareCalibration(s) {
+  s = s || db.settings;
+  const v = Number(s && s.fareCalibration);
+  return (Number.isFinite(v) && v >= 0.5 && v <= 2) ? v : 1.10;
+}
 function suggestedFare(cls, km, multiplier) {
   // Flagfall + per-km (no min-fare plateau): distance always moves price.
   // km here is road km (haversine x1.3, min 1) — identical formula in the
   // rider app, so the floor the rider sees is the floor the server accepts.
+  // fareCalibration (default 1.10) lifts the whole base fare so the
+  // captain's net at the floor matches Tirhal's net (see defaultSettings).
   const f = fareParts(cls);
-  const base = f.flagfall + Math.max(0, Number(km) || 0) * f.perKm;
+  const base = (f.flagfall + Math.max(0, Number(km) || 0) * f.perKm) * fareCalibration();
   return Math.round(base * (multiplier || 1) / 100) * 100;
 }
 
@@ -300,7 +314,8 @@ function pricingFor(city, opts) {
     rickshawFlagfall: fareParts('rickshaw', s).flagfall,
     rickshawPerKm: fareParts('rickshaw', s).perKm,
     economyFlagfall: fareParts('economy', s).flagfall,
-    economyPerKm: fareParts('economy', s).perKm
+    economyPerKm: fareParts('economy', s).perKm,
+    fareCalibration: fareCalibration(s)
     // NOTE: commission deliberately NOT exposed here — customers never see it.
   };
 }
@@ -329,7 +344,7 @@ function adminPricingState() {
     config: {
       surgePeak: s.surgePeak, surgeNormal: s.surgeNormal,
       surgeQuiet: s.surgeQuiet, surgeLateNight: s.surgeLateNight,
-      surgeDemandMax: s.surgeDemandMax
+      surgeDemandMax: s.surgeDemandMax, fareCalibration: fareCalibration(s)
     }
   };
 }
@@ -345,6 +360,7 @@ function publicPricing(city, opts) {
     rickshawPerKmFactor: p.rickshawPerKmFactor, rickshawMinFare: p.rickshawMinFare,
     rickshawFlagfall: p.rickshawFlagfall, rickshawPerKm: p.rickshawPerKm,
     economyFlagfall: p.economyFlagfall, economyPerKm: p.economyPerKm,
+    fareCalibration: p.fareCalibration,
     waitingFreeMinutes: db.settings.waitingFreeMinutes,
     waitingFeePerMinute: db.settings.waitingFeePerMinute
   };
@@ -1270,6 +1286,7 @@ const server = http.createServer(async (req, res) => {
           if (b[k] != null) { const v = Number(b[k]); if (Number.isFinite(v)) b[k] = Math.min(2, Math.max(0.5, v)); else delete b[k]; }
         });
         if (b.surgeDemandMax != null) { const v = Number(b.surgeDemandMax); if (Number.isFinite(v)) b.surgeDemandMax = Math.min(2, Math.max(1, v)); else delete b.surgeDemandMax; }
+        if (b.fareCalibration != null) { const v = Number(b.fareCalibration); if (Number.isFinite(v)) b.fareCalibration = Math.min(2, Math.max(0.5, v)); else delete b.fareCalibration; }
         if (b.minDriverBalance != null) { const v = Math.round(Number(b.minDriverBalance)); if (Number.isFinite(v) && v >= 0) b.minDriverBalance = v; else delete b.minDriverBalance; }
         if (b.waitingFreeMinutes != null) { const v = Math.round(Number(b.waitingFreeMinutes)); if (Number.isFinite(v)) b.waitingFreeMinutes = Math.min(15, Math.max(0, v)); else delete b.waitingFreeMinutes; }
         if (b.waitingFeePerMinute != null) { const v = Math.round(Number(b.waitingFeePerMinute)); if (Number.isFinite(v)) b.waitingFeePerMinute = Math.min(5000, Math.max(0, v)); else delete b.waitingFeePerMinute; }
@@ -2010,6 +2027,7 @@ label{display:block;margin:8px 0;font-size:13px;color:#5b7290;font-weight:700}
 <label>⏱️ انتظار مجاني بعد وصول الكابتن (دقائق) <input id="f_waitingFreeMinutes" type="number" min="0" max="15"></label>
 <label>⏱️ رسم الانتظار بعد المجاني (جنيه لكل دقيقة) <input id="f_waitingFeePerMinute" type="number" min="0" max="5000"></label>
 <label>أقصى معامل لزحمة الطلبات (مثال 1.5) <input id="f_surgeDemandMax" type="number" step="0.05" min="1" max="2"></label>
+<label>معايرة السعر مقابل ترحال (1.10 = أعلى 10% عشان صافي الكابتن يقرب من ترحال) <input id="f_fareCalibration" type="number" step="0.01" min="0.5" max="2"></label>
 <div class="note">عمولتك ثابتة <b>3%</b> من كل مشوار، ركشة أو عربية.</div>
 <button onclick="saveFare()">حفظ الأسعار</button> <span id="fareMsg"></span></div>
 </div></div>
@@ -2076,13 +2094,13 @@ async function load(manual){
         '<td>'+esc(r.riderName||'—')+(r.driverName?' / '+esc(r.driverName):'')+'</td><td>'+fmt(r.finalPrice)+'</td><td>'+fmt(c)+'</td>'+
         '<td>'+fmt(r.status==='completed'?(r.finalPrice||0)-c:0)+'</td><td>'+esc((r.completedAt||r.createdAt||'').slice(0,16).replace('T',' '))+'</td></tr>'}).join('')+'</table>'
       :'<div class="card">لسه مافي مشاوير خلصت.</div>';
-    if(!settingsLoaded&&s.settings){['petrolPrice','economyMinFare','rickshawMinFare','surgePeak','surgeNormal','surgeQuiet','surgeLateNight','surgeDemandMax','waitingFreeMinutes','waitingFeePerMinute'].forEach(function(f){
+    if(!settingsLoaded&&s.settings){['petrolPrice','economyMinFare','rickshawMinFare','surgePeak','surgeNormal','surgeQuiet','surgeLateNight','surgeDemandMax','fareCalibration','waitingFreeMinutes','waitingFeePerMinute'].forEach(function(f){
       if(s.settings[f]!=null)document.getElementById('f_'+f).value=s.settings[f]});settingsLoaded=true}
     if(!timer)timer=setInterval(function(){load(false)},5000);
   }catch(e){ if(manual)alert('ما قدرناش نوصّل للخادم، حاول تاني.'); }
 }
 async function saveFare(){var k=document.getElementById('k').value.trim();var b={};
-  ['petrolPrice','economyMinFare','rickshawMinFare','surgePeak','surgeNormal','surgeQuiet','surgeLateNight','surgeDemandMax','waitingFreeMinutes','waitingFeePerMinute'].forEach(function(f){b[f]=Number(document.getElementById('f_'+f).value)});
+  ['petrolPrice','economyMinFare','rickshawMinFare','surgePeak','surgeNormal','surgeQuiet','surgeLateNight','surgeDemandMax','fareCalibration','waitingFreeMinutes','waitingFeePerMinute'].forEach(function(f){b[f]=Number(document.getElementById('f_'+f).value)});
   var r=await fetch('/api/admin/settings',{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Key':k},body:JSON.stringify(b)});
   document.getElementById('fareMsg').textContent=r.ok?'اتحفظت الأسعار ✓':'تعذر الحفظ، راجع المفتاح';}
 document.getElementById('k').value=localStorage.ngk||'';if(localStorage.ngk)load(false);
@@ -2090,4 +2108,4 @@ document.getElementById('k').value=localStorage.ngk||'';if(localStorage.ngk)load
 }
 
 if (require.main === module) server.listen(PORT, () => console.log('Nile Go backend listening on :' + PORT));
-module.exports = { fareParts, pricingFor, timePricing, timeCurveFactor, pricingAnchors, demandFactor, zoneFactor, khartoumHour, khartoumParts, suggestedFare, fareModel };
+module.exports = { fareParts, fareCalibration, pricingFor, timePricing, timeCurveFactor, pricingAnchors, demandFactor, zoneFactor, khartoumHour, khartoumParts, suggestedFare, fareModel };
