@@ -623,6 +623,10 @@ function teamCounts() {
 }
 function publicUser(u) {
   if (!u) return null;
+  // One phone = one person = one name (هاشم 2026-12-24): returning a user
+  // unifies rider+driver accounts on that phone to the canonical (fullest)
+  // name; persisted on the next save().
+  if (u.phone) unifyCanonicalName(db.users, u.phone);
   // Photos + application details are admin-only (and the driver's own):
   // never in public/rider views or the admin users list.
   const { token, photoSelf, photoVehicle, photoLicense, email,
@@ -751,6 +755,43 @@ function normalizeName(n) {
 function namesMatch(a, b) {
   const x = normalizeName(a), y = normalizeName(b);
   return !!x && x === y;
+}
+// One phone = one person = one name (هاشم 2026-12-24). The phone is the
+// verified identity; the FIRST registered name is canonical, and when the
+// same phone already carries two spellings (rider «هاشم» + captain
+// «هاشم عمر هاشم علي») the fullest/longest one wins everywhere. Logging in
+// or re-registering with a shorter form never renames the person.
+function nameWords(n) { const x = normalizeName(n); return x ? x.split(' ') : []; }
+// Entered name is acceptable for login when it equals the canonical name or
+// is a word-subset of it in order («هاشم» / «هاشم عمر» / «هاشم علي» for
+// «هاشم عمر هاشم علي»). A totally different name is rejected.
+function nameMatchesCanonical(entered, canonical) {
+  const e = nameWords(entered), c = nameWords(canonical);
+  if (!e.length || !c.length || e.length > c.length) return false;
+  let i = 0;
+  for (const w of c) if (w === e[i]) i++;
+  return i === e.length;
+}
+function pickCanonicalName(names) {
+  const clean = (names || []).map(n => String(n || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+  if (!clean.length) return '';
+  return clean.slice().sort((a, b) =>
+    nameWords(b).length - nameWords(a).length || b.length - a.length)[0];
+}
+// Sets every account on this phone (both roles) to the canonical name.
+// extraName joins the candidates only when it is the same person written
+// fuller/shorter (subset relation), so a stranger's name never renames.
+// Returns { name, changed, accounts }.
+function unifyCanonicalName(users, phone, extraName) {
+  const accounts = (users || []).filter(u => u && u.phone === phone);
+  const existing = pickCanonicalName(accounts.map(u => u.name));
+  let name = existing;
+  if (extraName && (!existing || nameMatchesCanonical(extraName, existing)
+      || nameMatchesCanonical(existing, extraName)))
+    name = pickCanonicalName([existing, extraName]);
+  let changed = false;
+  if (name) accounts.forEach(u => { if (u.name !== name) { u.name = name; changed = true; } });
+  return { name, changed, accounts };
 }
 function normalizeEmail(e) { return String(e || '').trim().toLowerCase(); }
 function validEmail(e) {
@@ -1015,7 +1056,9 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/admin/users') return send(res, 200, { users: db.users.map(u => Object.assign(
         u.role === 'driver' ? adminUser(u)
           : Object.assign(publicUser(u), { email: u.email || '', verified: !!u.verified, suspended: isSuspended(u), online: !!u.online, city: u.city || 'madani' }),
-        { phoneValid: validSudanesePhone(u.phone), rideSummary: rideSummaryForUser(u, db.rides) })) });
+        { phoneValid: validSudanesePhone(u.phone), rideSummary: rideSummaryForUser(u, db.rides),
+          rolesForPhone: db.users.filter(x => x.phone === u.phone).map(x => x.role),
+          bothRoles: db.users.some(x => x.phone === u.phone && x.role !== u.role) })) });
       if (p === '/api/admin/drivers/live' && req.method === 'GET') {
         return send(res, 200, { drivers: liveDrivers(url.searchParams.get('city') || '')
           .map(u => liveDriverView(u, true)) });
@@ -1272,14 +1315,17 @@ const server = http.createServer(async (req, res) => {
         return send(res, 400, { error: 'role_required', message: 'اختار نوع الحساب الأول.' });
       const phone = normalizePhone(b.phone);
       const u = db.users.find(x => x.phone === phone && x.role === b.role);
+      // Canonical name for this phone across both roles; a shorter entered
+      // form («هاشم») logs in but never renames («هاشم عمر هاشم علي»).
+      const canonical = unifyCanonicalName(db.users, phone).name;
       // Legacy bad-format number (e.g. 05...): login still works when the
       // exact account + name match — grandfathered, never locked out.
-      if (!validSudanesePhone(phone) && !(u && namesMatch(b.name, u.name)))
+      if (!validSudanesePhone(phone) && !(u && nameMatchesCanonical(b.name, canonical)))
         return send(res, 400, { error: 'bad_phone', code: 'bad_phone', message: BAD_PHONE_MSG });
       if (!u)
         return send(res, 404, { error: 'not_registered', code: 'not_registered',
           message: 'الرقم ده ما مسجل عندنا، اعمل حساب جديد الأول' });
-      if (!namesMatch(b.name, u.name))
+      if (!nameMatchesCanonical(b.name, canonical))
         return send(res, 403, { error: 'name_mismatch', code: 'name_mismatch',
           message: 'الاسم ما مطابق للرقم المسجل عندنا. اتأكد من الاسم ورقم الهاتف زي ما سجلتهم أول مرة.' });
       if (verificationOn() && !u.verified && !isGrandfathered(u, db.rides))
@@ -1293,7 +1339,11 @@ const server = http.createServer(async (req, res) => {
       // user's other session; only mint one when there is none.
       if (!u.token) u.token = crypto.randomBytes(24).toString('hex');
       save();
-      return send(res, 200, { token: u.token,
+      const nameLocked = normalizeName(b.name) !== normalizeName(canonical);
+      return send(res, 200, { token: u.token, alreadyRegistered: true,
+        nameLocked, canonicalName: canonical,
+        message: nameLocked
+          ? 'الرقم ده مسجل عندنا باسم ' + canonical + '، دخّلناك بنفس الاسم' : '',
         user: u.role === 'driver' ? driverSelfView(u) : riderSelfView(u) });
     }
 
@@ -1324,9 +1374,12 @@ const server = http.createServer(async (req, res) => {
       }
       if (!Number.isFinite(u.balance)) u.balance = 0;
       if (!['pending','approved','rejected'].includes(u.approvalStatus)) u.approvalStatus = 'pending';
+      const canonical = unifyCanonicalName(db.users, phone).name;
       if (!u.token) u.token = crypto.randomBytes(24).toString('hex');
       save();
-      return send(res, 200, { token: u.token, user: driverSelfView(u) });
+      return send(res, 200, { token: u.token, alreadyRegistered: true,
+        nameLocked: normalizeName(b.name || canonical) !== normalizeName(canonical),
+        canonicalName: canonical, user: driverSelfView(u) });
     }
 
     // register (rider or driver) — official account creation (هاشم 2026-12-24):
@@ -1367,8 +1420,12 @@ const server = http.createServer(async (req, res) => {
       // Verification gate: new accounts, and existing accounts still pending
       // verification, must present a confirmed unused code when it is on.
       // Already-accepted (verified/grandfathered) accounts are untouched.
+      // One phone = one person: an account in the OTHER role with this
+      // phone means the person (and his verified number) already exists.
+      const phoneAccounts = db.users.filter(x => x.phone === b.phone);
+      const phoneVerified = phoneAccounts.some(x => x.verified || isGrandfathered(x, db.rides));
       let usedVerification = null;
-      const needsVerification = verificationOn()
+      const needsVerification = verificationOn() && !phoneVerified
         && (!u || (!u.verified && !isGrandfathered(u, db.rides)));
       if (needsVerification) {
         expireVerifications();
@@ -1382,6 +1439,7 @@ const server = http.createServer(async (req, res) => {
           return send(res, 403, { error: 'verification_required', code: 'verification_required',
             message: 'لازم تأكد رقمك بواتساب الأول عشان تكمل التسجيل' });
       }
+      const alreadyRegistered = phoneAccounts.length > 0;
       if (!u) {
         u = { id: id(), role: b.role, name: b.name, phone: b.phone, createdAt: now(),
               rating: 5.0, ratingCount: 0, online: false,
@@ -1412,21 +1470,46 @@ const server = http.createServer(async (req, res) => {
           }
         }
       }
-      u.name = b.name;
+      // Name is locked to the phone: re-register/login never overwrites it.
+      // A fuller writing of the SAME name may complete it («هاشم» ->
+      // «هاشم عمر هاشم علي»); a different name is ignored, canonical shown.
+      const unified = unifyCanonicalName(db.users, b.phone, b.name);
+      if (phoneVerified && !u.verified) {
+        u.verified = true; u.verificationStatus = 'verified'; u.verifiedAt = u.verifiedAt || now();
+      }
       if (usedVerification) {
         usedVerification.usedAt = now();
         u.verified = true; u.verificationStatus = 'verified'; u.verifiedAt = now();
       }
       if (!u.token) u.token = crypto.randomBytes(24).toString('hex');
       save();
-      return send(res, 200, { token: u.token,
+      const nameLocked = normalizeName(b.name) !== normalizeName(unified.name);
+      return send(res, 200, { token: u.token, alreadyRegistered,
+        nameLocked, canonicalName: unified.name,
+        message: alreadyRegistered && nameLocked
+          ? 'الرقم ده مسجل عندنا باسم ' + unified.name + '، دخّلناك بنفس الاسم' : '',
         user: b.role === 'driver' ? driverSelfView(u) : riderSelfView(u) });
     }
 
     const me = authUser(req);
     if (!me) return send(res, 401, { error: 'login required' });
-    if (p === '/api/me')
+    if (p === '/api/me') {
+      unifyCanonicalName(db.users, me.phone);
       return send(res, 200, { user: me.role === 'driver' ? driverSelfView(me) : riderSelfView(me) });
+    }
+    // Official name edit from profile settings (either app): updates the
+    // canonical name on BOTH role accounts for this phone. Casual
+    // login/register never renames — only this deliberate edit does.
+    if (p === '/api/profile' && req.method === 'POST') {
+      const b = await readBody(req);
+      const name = String(b.name || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      if (name.length < 2)
+        return send(res, 400, { error: 'bad_name', message: 'اكتب اسمك الكامل من فضلك.' });
+      db.users.filter(x => x.phone === me.phone).forEach(x => { x.name = name; });
+      save();
+      return send(res, 200, { ok: true, canonicalName: name,
+        user: me.role === 'driver' ? driverSelfView(me) : riderSelfView(me) });
+    }
     // Live captains for rider/driver maps: anonymized, fresh GPS only.
     if (p === '/api/drivers/live' && req.method === 'GET') {
       const city = url.searchParams.get('city') || '';
@@ -1459,7 +1542,11 @@ const server = http.createServer(async (req, res) => {
       const needsReview = reviewKeys.some(k =>
         f[k] !== null && f[k] !== '' && String(me[k] || '') !== String(f[k]))
         || (b.vehicleClass && b.vehicleClass !== me.vehicleClass);
-      if (b.name && String(b.name).trim().length >= 2) me.name = String(b.name).trim().slice(0, 80);
+      if (b.name && String(b.name).trim().length >= 2) {
+        // Official edit: canonical name updates on both role accounts.
+        const newName = String(b.name).trim().replace(/\s+/g, ' ').slice(0, 80);
+        db.users.filter(x => x.phone === me.phone).forEach(x => { x.name = newName; });
+      }
       ['age','address','licenseNumber','plate','vehicle','vehicleModel','vehicleYear']
         .forEach(k => { if (f[k] !== null && f[k] !== '') me[k] = f[k]; });
       if (b.vehicleClass) me.vehicleClass = b.vehicleClass === 'rickshaw' ? 'rickshaw' : 'economy';
