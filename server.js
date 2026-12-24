@@ -21,6 +21,15 @@ function defaultSettings() {
     economyMinFare: 19000,
     rickshawPerKmFactor: 0.18,   // ~2,390 SDG/km
     rickshawMinFare: 10000,
+    // Flagfall + per-km fare (2026-12-24, هاشم: 1.7km and 2km showed the
+    // same price because minFare dominated). Fare = flagfall + km x perKm,
+    // so EVERY distance prices differently. 0 = derive: flagfall =
+    // 0.68 x minFare (rickshaw 6,800 / economy 12,920), perKm =
+    // petrolPrice x perKmFactor (rickshaw ~2,390 / economy ~4,648).
+    // Hashim still tunes the level via petrol/min-fare in admin, or can
+    // set these explicitly via /api/admin/settings.
+    rickshawFlagfall: 0, economyFlagfall: 0,
+    rickshawPerKm: 0, economyPerKm: 0,
     commissionCar: 0.03,         // 3% — هاشم's profit from every trip (2026-12-22)
     commissionRickshaw: 0.03,    // 3% — same for rickshaw and economy car
     riderOfferMinFactor: 0.60,   // absolute safety: rider offer >= 60% of opening fare
@@ -119,11 +128,22 @@ load();
 
 const id = () => crypto.randomBytes(8).toString('hex');
 const now = () => new Date().toISOString();
+function fareParts(cls, s) {
+  s = s || db.settings;
+  const pos = v => (Number.isFinite(Number(v)) && Number(v) > 0) ? Number(v) : 0;
+  if (cls === 'rickshaw') return {
+    flagfall: pos(s.rickshawFlagfall) || 0.68 * s.rickshawMinFare,
+    perKm: pos(s.rickshawPerKm) || s.petrolPrice * s.rickshawPerKmFactor };
+  return {
+    flagfall: pos(s.economyFlagfall) || 0.68 * s.economyMinFare,
+    perKm: pos(s.economyPerKm) || s.petrolPrice * s.economyPerKmFactor };
+}
 function suggestedFare(cls, km, multiplier) {
-  const s = db.settings;
-  const base = cls === 'rickshaw'
-    ? Math.max(s.rickshawMinFare, km * s.petrolPrice * s.rickshawPerKmFactor)
-    : Math.max(s.economyMinFare, km * s.petrolPrice * s.economyPerKmFactor);
+  // Flagfall + per-km (no min-fare plateau): distance always moves price.
+  // km here is road km (haversine x1.3, min 1) — identical formula in the
+  // rider app, so the floor the rider sees is the floor the server accepts.
+  const f = fareParts(cls);
+  const base = f.flagfall + Math.max(0, Number(km) || 0) * f.perKm;
   return Math.round(base * (multiplier || 1) / 100) * 100;
 }
 
@@ -274,7 +294,12 @@ function pricingFor(city, opts) {
     local,
     petrolPrice: s.petrolPrice,
     economyPerKmFactor: s.economyPerKmFactor, economyMinFare: s.economyMinFare,
-    rickshawPerKmFactor: s.rickshawPerKmFactor, rickshawMinFare: s.rickshawMinFare
+    rickshawPerKmFactor: s.rickshawPerKmFactor, rickshawMinFare: s.rickshawMinFare,
+    // computed flagfall/per-km so rider fare matches server exactly
+    rickshawFlagfall: fareParts('rickshaw', s).flagfall,
+    rickshawPerKm: fareParts('rickshaw', s).perKm,
+    economyFlagfall: fareParts('economy', s).flagfall,
+    economyPerKm: fareParts('economy', s).perKm
     // NOTE: commission deliberately NOT exposed here — customers never see it.
   };
 }
@@ -317,6 +342,8 @@ function publicPricing(city, opts) {
     petrolPrice: p.petrolPrice,
     economyPerKmFactor: p.economyPerKmFactor, economyMinFare: p.economyMinFare,
     rickshawPerKmFactor: p.rickshawPerKmFactor, rickshawMinFare: p.rickshawMinFare,
+    rickshawFlagfall: p.rickshawFlagfall, rickshawPerKm: p.rickshawPerKm,
+    economyFlagfall: p.economyFlagfall, economyPerKm: p.economyPerKm,
     waitingFreeMinutes: db.settings.waitingFreeMinutes,
     waitingFeePerMinute: db.settings.waitingFeePerMinute
   };
@@ -1120,6 +1147,9 @@ const server = http.createServer(async (req, res) => {
           if (b[k] != null) { const v = Number(b[k]); if (Number.isFinite(v)) b[k] = Math.min(2, Math.max(0.5, v)); else delete b[k]; }
         });
         if (b.surgeDemandMax != null) { const v = Number(b.surgeDemandMax); if (Number.isFinite(v)) b.surgeDemandMax = Math.min(2, Math.max(1, v)); else delete b.surgeDemandMax; }
+        ['rickshawFlagfall','economyFlagfall','rickshawPerKm','economyPerKm'].forEach(k => {
+          if (b[k] != null) { const v = Math.round(Number(b[k])); if (Number.isFinite(v) && v >= 0 && v <= 200000) b[k] = v; else delete b[k]; }
+        });
         if (b.minDriverBalance != null) { const v = Math.round(Number(b.minDriverBalance)); if (Number.isFinite(v) && v >= 0) b.minDriverBalance = v; else delete b.minDriverBalance; }
         if (b.waitingFreeMinutes != null) { const v = Math.round(Number(b.waitingFreeMinutes)); if (Number.isFinite(v)) b.waitingFreeMinutes = Math.min(15, Math.max(0, v)); else delete b.waitingFreeMinutes; }
         if (b.waitingFeePerMinute != null) { const v = Math.round(Number(b.waitingFeePerMinute)); if (Number.isFinite(v)) b.waitingFeePerMinute = Math.min(5000, Math.max(0, v)); else delete b.waitingFeePerMinute; }
@@ -1746,8 +1776,8 @@ label{display:block;margin:8px 0;font-size:13px;color:#5b7290;font-weight:700}
 <h3>⚙️ إعدادات الأسعار</h3>
 <div class="card">
 <label>سعر لتر البنزين (جنيه) <input id="f_petrolPrice" type="number"></label>
-<label>عربية اقتصادية: أقل سعر (جنيه) <input id="f_economyMinFare" type="number"></label>
-<label>ركشة: أقل سعر (جنيه) <input id="f_rickshawMinFare" type="number"></label>
+<label>عربية اقتصادية: أساس السعر — رسم الفتح 68% منه + سعر الكيلو (جنيه) <input id="f_economyMinFare" type="number"></label>
+<label>ركشة: أساس السعر — رسم الفتح 68% منه + سعر الكيلو (جنيه) <input id="f_rickshawMinFare" type="number"></label>
 <label>معامل زحمة الصباح والعشا (مثال 1.25 = أعلى 25%) <input id="f_surgePeak" type="number" step="0.05" min="0.5" max="2"></label>
 <label>معامل الوقت العادي (مثال 1 = بدون تغيير) <input id="f_surgeNormal" type="number" step="0.05" min="0.5" max="2"></label>
 <label>معامل الظهر والفجر الهادي (مثال 0.9 = أخف 10%) <input id="f_surgeQuiet" type="number" step="0.05" min="0.5" max="2"></label>
@@ -1835,4 +1865,4 @@ document.getElementById('k').value=localStorage.ngk||'';if(localStorage.ngk)load
 }
 
 if (require.main === module) server.listen(PORT, () => console.log('Nile Go backend listening on :' + PORT));
-module.exports = { pricingFor, timePricing, timeCurveFactor, pricingAnchors, demandFactor, zoneFactor, khartoumHour, khartoumParts, suggestedFare, fareModel };
+module.exports = { fareParts, pricingFor, timePricing, timeCurveFactor, pricingAnchors, demandFactor, zoneFactor, khartoumHour, khartoumParts, suggestedFare, fareModel };
