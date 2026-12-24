@@ -703,6 +703,38 @@ function normalizePhone(p) {
   else if (d.length === 9 && d.startsWith('9')) d = '0' + d;
   return d;
 }
+// Sudanese mobile numbers only (هاشم 2026-12-24): 09xxxxxxxx (10 digits).
+// 05xxxxxxxx is Saudi and must be rejected for NEW registrations.
+// Existing accounts with a bad-format number are grandfathered for LOGIN
+// only (exact name+phone match) so nobody already registered is locked out.
+const BAD_PHONE_MSG = 'اكتب رقم سوداني صحيح بيبدأ بـ 09';
+function validSudanesePhone(p) { return /^09\d{8}$/.test(normalizePhone(p)); }
+// Per-person ride outcome for admin «الناس المسجلة» (هاشم 2026-12-24):
+// summary only — counts + last ride, never the full rides list per user.
+const RIDE_STATUS_AR = { completed: 'تم', cancelled: 'اتلغى', open: 'مستني كابتن',
+  accepted: 'الكابتن في الطريق', arrived: 'الكابتن وصل', started: 'المشوار شغال' };
+function rideSummaryForUser(u, rides) {
+  const mine = (rides || []).filter(r => r && (r.riderId === u.id || r.driverId === u.id));
+  const active = ['open', 'accepted', 'arrived', 'started'];
+  const last = mine.slice().sort((a, b) =>
+    String(b.createdAt || '').localeCompare(String(a.createdAt || '')))[0] || null;
+  const priceOf = r => [r.finalPrice, r.agreedPrice, r.offerPrice, r.suggestedPrice]
+    .map(Number).find(v => Number.isFinite(v) && v > 0) || null;
+  return {
+    total: mine.length,
+    completed: mine.filter(r => r.status === 'completed').length,
+    cancelled: mine.filter(r => r.status === 'cancelled').length,
+    active: mine.filter(r => active.includes(r.status)).length,
+    lastRide: last ? {
+      status: last.status || '', statusAr: RIDE_STATUS_AR[last.status] || last.status || '',
+      from: last.from || '', to: last.to || '', createdAt: last.createdAt || '',
+      completedAt: last.completedAt || null, price: priceOf(last),
+      finalPrice: Number.isFinite(Number(last.finalPrice)) && last.finalPrice != null ? Number(last.finalPrice) : null,
+      agreedPrice: Number.isFinite(Number(last.agreedPrice)) && last.agreedPrice != null ? Number(last.agreedPrice) : null,
+      roleInRide: last.driverId === u.id ? 'driver' : 'rider'
+    } : null
+  };
+}
 // AUTH-HELPERS-START (pure functions; extracted by work/test_auth.js)
 // Name+phone login (هاشم 2026-12-24): a returning, already-accepted user
 // enters with his name and phone only — no code every time. The name check
@@ -816,9 +848,14 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { enabled: false, error: 'تأكيد الواتساب لسه ما اتفعّلش' });
       const b = await readBody(req);
       const phone = normalizePhone(b.phone);
-      if (!/^0\d{9}$/.test(phone) || !['rider', 'driver'].includes(b.role))
-        return send(res, 400, { error: 'رقم الهاتف ما صحيح، اكتبه بالشكل ده: 09xxxxxxxx' });
-      const existingUser = db.users.find(x => x.phone === phone && x.role === b.role);
+      const existingUser = ['rider', 'driver'].includes(b.role)
+        ? db.users.find(x => x.phone === phone && x.role === b.role) : null;
+      // Bad-format number: no code is ever sent to it. An already-accepted
+      // legacy account needs no code anyway (handled just below).
+      if (!['rider', 'driver'].includes(b.role)
+          || (!validSudanesePhone(phone)
+              && !(existingUser && (existingUser.verified || isGrandfathered(existingUser, db.rides)))))
+        return send(res, 400, { error: BAD_PHONE_MSG, code: 'bad_phone', message: BAD_PHONE_MSG });
       // Driver login («عندي حساب»): unknown phone is told plainly and
       // offered a new application; a known driver still gets a code.
       if (b.purpose === 'login' && b.role === 'driver' && !existingUser)
@@ -975,7 +1012,10 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { ok: true, status: v.status });
       }
       if (p === '/api/admin/rides') return send(res, 200, { rides: db.rides.slice(-200).reverse() });
-      if (p === '/api/admin/users') return send(res, 200, { users: db.users.map(u => u.role === 'driver' ? adminUser(u) : Object.assign(publicUser(u), { email: u.email || '', verified: !!u.verified, suspended: isSuspended(u), online: !!u.online, city: u.city || 'madani' })) });
+      if (p === '/api/admin/users') return send(res, 200, { users: db.users.map(u => Object.assign(
+        u.role === 'driver' ? adminUser(u)
+          : Object.assign(publicUser(u), { email: u.email || '', verified: !!u.verified, suspended: isSuspended(u), online: !!u.online, city: u.city || 'madani' }),
+        { phoneValid: validSudanesePhone(u.phone), rideSummary: rideSummaryForUser(u, db.rides) })) });
       if (p === '/api/admin/drivers/live' && req.method === 'GET') {
         return send(res, 200, { drivers: liveDrivers(url.searchParams.get('city') || '')
           .map(u => liveDriverView(u, true)) });
@@ -1231,10 +1271,11 @@ const server = http.createServer(async (req, res) => {
       if (!['rider', 'driver'].includes(b.role))
         return send(res, 400, { error: 'role_required', message: 'اختار نوع الحساب الأول.' });
       const phone = normalizePhone(b.phone);
-      if (!/^0\d{9}$/.test(phone))
-        return send(res, 400, { error: 'bad_phone',
-          message: 'رقم الهاتف ما صحيح، اكتبه بالشكل ده: 09xxxxxxxx' });
       const u = db.users.find(x => x.phone === phone && x.role === b.role);
+      // Legacy bad-format number (e.g. 05...): login still works when the
+      // exact account + name match — grandfathered, never locked out.
+      if (!validSudanesePhone(phone) && !(u && namesMatch(b.name, u.name)))
+        return send(res, 400, { error: 'bad_phone', code: 'bad_phone', message: BAD_PHONE_MSG });
       if (!u)
         return send(res, 404, { error: 'not_registered', code: 'not_registered',
           message: 'الرقم ده ما مسجل عندنا، اعمل حساب جديد الأول' });
@@ -1261,9 +1302,9 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/driver/login' && req.method === 'POST') {
       const b = await readBody(req);
       const phone = normalizePhone(b.phone);
-      if (!/^0\d{9}$/.test(phone))
-        return send(res, 400, { error: 'رقم الهاتف ما صحيح، اكتبه بالشكل ده: 09xxxxxxxx' });
       const u = db.users.find(x => x.phone === phone && x.role === 'driver');
+      if (!validSudanesePhone(phone) && !u)
+        return send(res, 400, { error: BAD_PHONE_MSG, code: 'bad_phone', message: BAD_PHONE_MSG });
       if (!u)
         return send(res, 404, { code: 'not_found',
           error: 'الرقم ده ما مسجل عندنا يا كابتن. لو أول مرة، اعمل حساب جديد وابعث طلب انضمام.' });
@@ -1300,10 +1341,11 @@ const server = http.createServer(async (req, res) => {
       if (!b.name || !b.phone || !['rider', 'driver'].includes(b.role))
         return send(res, 400, { error: 'name, phone, role (rider|driver) required' });
       b.phone = normalizePhone(b.phone);
-      if (!/^0\d{9}$/.test(b.phone))
-        return send(res, 400, { error: 'bad_phone',
-          message: 'رقم الهاتف ما صحيح، اكتبه بالشكل ده: 09xxxxxxxx' });
       let u = db.users.find(x => x.phone === b.phone && x.role === b.role);
+      // NEW registrations must be Sudanese 09...; silent re-register of an
+      // existing legacy account is untouched.
+      if (!validSudanesePhone(b.phone) && !u)
+        return send(res, 400, { error: 'bad_phone', code: 'bad_phone', message: BAD_PHONE_MSG });
       const email = normalizeEmail(b.email);
       const emailRequired = !u && (b.role === 'rider' || !!b.application);
       if (emailRequired && !email)
