@@ -127,52 +127,151 @@ function suggestedFare(cls, km, multiplier) {
   return Math.round(base * (multiplier || 1) / 100) * 100;
 }
 
-// ---------- dynamic pricing: time of day (Sudan) x live demand/supply ----------
-// No real traffic feed exists for Madani, so "congestion" is estimated from
-// the clock (rush hours) plus how many open requests chase how many online
-// drivers in the city right now. Honest labels say exactly that.
-function khartoumHour(date) {
+// ---------- dynamic pricing v2 (2026-12-24, هاشم: «السعر ثابت») ----------
+// Like inDrive/Yango feel, honest inputs only (no fake traffic feed):
+//  1) Smooth Sudan time curve — anchor points interpolated minute-by-minute,
+//     so 07:10 ≠ 08:00 ≠ 13:00 ≠ 15:30 ≠ 18:30. Friday has its own curve
+//     (quiet morning/prayer, busier evening).
+//  2) Live supply/demand AROUND THE PICKUP (~3km): online approved captains
+//     with fresh GPS vs open requests near that spot (city-wide fallback).
+//  3) Small zone factor by distance from the city centre (busy core costs a
+//     touch more, far edge a touch less).
+// Admin settings still steer it: surgePeak = rush anchor, surgeNormal =
+// ordinary anchor, surgeQuiet = quiet anchor, surgeLateNight = late anchor,
+// surgeDemandMax caps the demand factor. Total multiplier clamped 0.90–1.60.
+const CITY_CENTERS = {
+  madani: [14.401, 33.519], portsudan: [19.617, 37.216],
+  khartoum: [15.603, 32.534], bahri: [15.621, 32.535], omdurman: [15.644, 32.478]
+};
+function khartoumParts(date) {
+  const d = date || new Date();
   try {
-    return Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Khartoum', hour: 'numeric', hourCycle: 'h23' }).format(date || new Date()));
-  } catch (e) { return (date || new Date()).getUTCHours() + 2; } // Sudan = UTC+2
+    const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Khartoum',
+      weekday: 'short', hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(d);
+    const get = t => (parts.find(x => x.type === t) || {}).value;
+    const hour = Number(get('hour')) % 24, minute = Number(get('minute')) || 0;
+    return { hourFloat: hour + minute / 60, hour, minute, isFriday: get('weekday') === 'Fri' };
+  } catch (e) { // Sudan = UTC+2 fallback
+    const h = (d.getUTCHours() + 2) % 24;
+    return { hourFloat: h + d.getUTCMinutes() / 60, hour: h, minute: d.getUTCMinutes(), isFriday: d.getUTCDay() === 5 };
+  }
 }
-function timePricing(hour, s) {
+function khartoumHour(date) { return khartoumParts(date).hour; }
+function pricingAnchors(s, isFriday) {
+  const N = s.surgeNormal || 1, P = s.surgePeak || 1.25,
+        Q = s.surgeQuiet || 0.9, L = s.surgeLateNight || 1.15;
+  const mix = (a, b, t) => a + (b - a) * t;
+  if (isFriday) return [ // [hour, factor] — جمعة: صباح هادي، عشا زحمة
+    [0, L], [4, L], [5, Q], [7, mix(Q, N, 0.25)], [9, mix(Q, N, 0.55)],
+    [11, Q], [13, Q], [14.5, mix(Q, N, 0.5)], [16, N], [17.5, mix(N, P, 0.8)],
+    [19, P], [20.5, mix(N, P, 0.55)], [22, mix(N, L, 0.5)], [23.5, L], [24, L]
+  ];
+  return [
+    [0, L], [3.5, L], [5, Q], [6, mix(Q, N, 0.4)], [7, mix(N, P, 0.65)],
+    [7.75, P], [9, mix(N, P, 0.85)], [10, mix(N, P, 0.35)], [11.5, N],
+    [13, mix(Q, N, 0.3)], [14, mix(Q, N, 0.5)], [15.5, mix(N, P, 0.45)],
+    [16.5, mix(N, P, 0.7)], [17.5, P], [19.5, mix(N, P, 0.9)],
+    [20.5, mix(N, P, 0.4)], [21.5, mix(N, P, 0.15)], [22.5, mix(N, L, 0.5)],
+    [23.5, L], [24, L]
+  ];
+}
+function timeCurveFactor(hourFloat, s, isFriday) {
+  const a = pricingAnchors(s, isFriday);
+  const h = ((hourFloat % 24) + 24) % 24;
+  for (let i = 1; i < a.length; i++) {
+    if (h <= a[i][0]) {
+      const [h0, f0] = a[i - 1], [h1, f1] = a[i];
+      return Math.round((f0 + (f1 - f0) * ((h - h0) / Math.max(0.01, h1 - h0))) * 1000) / 1000;
+    }
+  }
+  return a[a.length - 1][1];
+}
+function periodLabel(hourFloat, isFriday) {
+  const h = hourFloat;
+  if (isFriday && h >= 10.5 && h < 14) return { period: 'friday-prayer', label: 'وقت صلاة الجمعة 🕌 الدنيا هادية والأسعار أخف' };
+  if (h >= 6.75 && h < 9.5) return { period: 'morning-peak', label: 'زحمة الصباح 🔥' };
+  if (h >= 9.5 && h < 12) return { period: 'late-morning', label: 'الصباح ماشي 🌤️' };
+  if (h >= 12 && h < 14.5) return { period: 'midday', label: 'الظهر هادي 🌤️ الأسعار أخف' };
+  if (h >= 14.5 && h < 17) return { period: 'afternoon', label: 'رجعة العصر 🚸 الحركة بتزيد' };
+  if (h >= 17 && h < 20.5) return { period: 'evening-peak', label: 'زحمة العشا 🔥' };
+  if (h >= 20.5 && h < 23) return { period: 'evening', label: 'العشا هادي 🌙' };
+  if (h >= 5 && h < 6.75) return { period: 'dawn', label: 'الفجر هادي 🌅 الأسعار أخف' };
+  return { period: 'late-night', label: 'آخر الليل 🌙 كباتن أقل' };
+}
+function timePricing(hour, s, isFriday) {
   s = s || db.settings;
-  if (hour >= 7 && hour < 9)  return { factor: s.surgePeak,      period: 'morning-peak', label: 'وقت زحمة الصباح 🔥 الأسعار أعلى شوية' };
-  if (hour >= 17 && hour < 20) return { factor: s.surgePeak,     period: 'evening-peak', label: 'وقت زحمة العشا 🔥 الأسعار أعلى شوية' };
-  if (hour >= 12 && hour < 17) return { factor: s.surgeQuiet,    period: 'midday',       label: 'وقت الظهر هادي 🌤️ الأسعار أخف شوية' };
-  if (hour >= 5 && hour < 7)   return { factor: s.surgeQuiet,    period: 'dawn',         label: 'الفجر هادي 🌅 الأسعار أخف شوية' };
-  if (hour >= 23 || hour < 5)  return { factor: s.surgeLateNight, period: 'late-night',  label: 'آخر الليل 🌙 سائقين أقل، الأسعار أعلى شوية' };
-  return { factor: s.surgeNormal, period: 'normal', label: 'الدنيا هادية 🌸 الأسعار عادية' };
+  const factor = timeCurveFactor(hour, s, !!isFriday);
+  const pl = periodLabel(hour, !!isFriday);
+  return { factor, period: pl.period, label: pl.label };
 }
 function demandFactor(openRequests, onlineDrivers, s) {
   s = s || db.settings;
   const cap = s.surgeDemandMax || 1.5;
-  if (!openRequests) return 1;
-  if (!onlineDrivers) return Math.min(cap, 1.3); // requests waiting, nobody online
-  const ratio = openRequests / onlineDrivers;
-  if (ratio <= 0.5) return 1;
-  return Math.min(cap, Math.round((1 + (ratio - 0.5) * 0.25) * 100) / 100);
+  let df;
+  if (!openRequests) df = onlineDrivers >= 3 ? 0.95 : onlineDrivers >= 1 ? 0.98 : 1;
+  else if (!onlineDrivers) df = 1.25;
+  else df = 0.94 + 0.22 * Math.log(1 + openRequests / onlineDrivers);
+  return Math.round(Math.min(cap, Math.max(0.92, df)) * 1000) / 1000;
+}
+function havKmCoords(lat1, lng1, lat2, lng2) {
+  const R = 6371, dLa = (lat2 - lat1) * Math.PI / 180, dLo = (lng2 - lng1) * Math.PI / 180;
+  const h = Math.sin(dLa / 2) ** 2 + Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.sin(dLo / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+function zoneFactor(city, lat, lng) {
+  const c = CITY_CENTERS[normCity(city)];
+  if (!c || !Number.isFinite(lat) || !Number.isFinite(lng))
+    return { factor: 1, zone: 'city', zoneLabel: '' };
+  const d = havKmCoords(lat, lng, c[0], c[1]);
+  if (d <= 1.5) return { factor: 1.05, zone: 'centre', zoneLabel: 'وسط المدينة' };
+  if (d <= 3) return { factor: 1.02, zone: 'inner', zoneLabel: 'قريب من الوسط' };
+  if (d <= 6) return { factor: 1, zone: 'outer', zoneLabel: '' };
+  return { factor: 0.98, zone: 'edge', zoneLabel: 'طرف المدينة' };
 }
 function pricingFor(city, opts) {
   opts = opts || {};
   const s = db.settings;
-  const hour = opts.hour != null ? opts.hour : khartoumHour();
-  const tp = timePricing(hour, s);
-  const openRequests = opts.openRequests != null ? opts.openRequests
-    : db.rides.filter(r => r.status === 'open' && (!city || r.city === city)).length;
-  const onlineDrivers = opts.onlineDrivers != null ? opts.onlineDrivers
-    : db.users.filter(u => u.role === 'driver' && u.online && (!city || u.city === city)).length;
+  city = normCity(city);
+  const parts = opts.date || opts.hour == null ? khartoumParts(opts.date) : null;
+  const hourFloat = opts.hour != null ? opts.hour : parts.hourFloat;
+  const isFriday = opts.isFriday != null ? !!opts.isFriday : !!(parts && parts.isFriday);
+  const tp = timePricing(hourFloat, s, isFriday);
+  const lat = Number(opts.lat), lng = Number(opts.lng);
+  const hasCoords = Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+  const cls = opts.cls === 'rickshaw' || opts.cls === 'economy' ? opts.cls : null;
+  // Supply: online + approved + not suspended, same city (+class if asked).
+  const pool = db.users.filter(u => u.role === 'driver' && u.online
+    && approvalStatus(u) === 'approved' && !isSuspended(u)
+    && normCity(u.city) === city && (!cls || (u.vehicleClass === 'rickshaw' ? 'rickshaw' : 'economy') === cls));
+  const cutoff = Date.now() - 90 * 1000;
+  const fresh = pool.filter(u => u.location && Number.isFinite(u.location.lat)
+    && Date.parse(u.location.updatedAt || '') >= cutoff);
+  const driversNearby = hasCoords
+    ? fresh.filter(u => havKmCoords(lat, lng, u.location.lat, u.location.lng) <= 3).length : null;
+  const openPool = db.rides.filter(r => r.status === 'open' && normCity(r.city) === city
+    && (!cls || r.vehicleClass === cls));
+  const openNearby = hasCoords
+    ? openPool.filter(r => Number.isFinite(r.fromLat) && Number.isFinite(r.fromLng)
+        && havKmCoords(lat, lng, r.fromLat, r.fromLng) <= 3).length : null;
+  // Prefer the 3km picture when we have any local signal; else city-wide.
+  const local = hasCoords && (driversNearby > 0 || openNearby > 0);
+  const openRequests = opts.openRequests != null ? opts.openRequests : (local ? openNearby : openPool.length);
+  const onlineDrivers = opts.onlineDrivers != null ? opts.onlineDrivers : (local ? driversNearby : pool.length);
   const df = demandFactor(openRequests, onlineDrivers, s);
-  const multiplier = Math.round(tp.factor * df * 100) / 100;
+  const zf = zoneFactor(city, hasCoords ? lat : null, hasCoords ? lng : null);
+  const multiplier = Math.round(Math.min(1.6, Math.max(0.9, tp.factor * df * zf.factor)) * 1000) / 1000;
   let label = tp.label;
-  if (df > 1) label = 'طلبات كتير دلوقتي 🔥 الأسعار أعلى شوية عشان نلاقي لك سائق بسرعة';
-  else if (multiplier < 1) label = tp.label;
-  else if (multiplier === 1) label = 'الدنيا هادية 🌸 الأسعار عادية';
+  if (df >= 1.08) label += ' — طلبات كتير حوالينك دلوقتي 🔥';
+  else if (driversNearby >= 3) label += ' — في كباتن قريبين منك 🟢';
   return {
-    city: city || 'madani', hour, period: tp.period, label,
-    timeFactor: tp.factor, demandFactor: df, multiplier,
+    city, hour: Math.floor(hourFloat), hourFloat: Math.round(hourFloat * 100) / 100,
+    isFriday, period: tp.period, label,
+    timeFactor: tp.factor, demandFactor: df, zoneFactor: zf.factor,
+    zone: zf.zone, zoneLabel: zf.zoneLabel, multiplier,
     openRequests, onlineDrivers,
+    driversNearby: driversNearby == null ? pool.length : driversNearby,
+    openNearby: openNearby == null ? openPool.length : openNearby,
+    local,
     petrolPrice: s.petrolPrice,
     economyPerKmFactor: s.economyPerKmFactor, economyMinFare: s.economyMinFare,
     rickshawPerKmFactor: s.rickshawPerKmFactor, rickshawMinFare: s.rickshawMinFare
@@ -180,9 +279,9 @@ function pricingFor(city, opts) {
   };
 }
 
-// Pricing state is ADMIN-ONLY (هاشم 2026-12-22: «الحاجة دي في الإدارة»).
-// Customers/drivers never see the band, factors, or percentages — the
-// suggested fare simply reflects the multiplier silently.
+// Pricing factors are ADMIN-ONLY detail; the rider sees only the period
+// label + nearby-captain count (هاشم 2026-12-24 wants the price to visibly
+// move with time/place like inDrive — the label explains why, honestly).
 const PRICING_CITIES = ['madani', 'portsudan', 'khartoum', 'bahri', 'omdurman'];
 // City isolation (هاشم 2026-12-22): each city's requests go only to that city's drivers.
 const CITIES = PRICING_CITIES;
@@ -194,11 +293,13 @@ function adminPricingState() {
   PRICING_CITIES.forEach(c => { cities[c] = pricingFor(c); });
   const main = cities.madani;
   return {
-    hour: main.hour, period: main.period, label: main.label,
+    hour: main.hour, hourFloat: main.hourFloat, isFriday: main.isFriday,
+    period: main.period, label: main.label,
     timeFactor: main.timeFactor, demandFactor: main.demandFactor,
-    multiplier: main.multiplier,
+    zoneFactor: main.zoneFactor, multiplier: main.multiplier,
     openRequests: main.openRequests, onlineDrivers: main.onlineDrivers,
-    cities,
+    driversNearby: main.driversNearby, cities,
+    curve: pricingAnchors(s, main.isFriday).map(([h, f]) => ({ hour: h, factor: Math.round(f * 1000) / 1000 })),
     config: {
       surgePeak: s.surgePeak, surgeNormal: s.surgeNormal,
       surgeQuiet: s.surgeQuiet, surgeLateNight: s.surgeLateNight,
@@ -206,12 +307,13 @@ function adminPricingState() {
     }
   };
 }
-// What rider/driver apps may receive: multiplier + base fare inputs only.
-// No label/period/factors/demand counts — nothing to display or explain.
-function publicPricing(city) {
-  const p = pricingFor(city);
+// What rider/driver apps receive: multiplier + fare inputs + period label +
+// nearby captain count. No factors/percentages/commission.
+function publicPricing(city, opts) {
+  const p = pricingFor(city, opts || {});
   return {
-    city: p.city, multiplier: p.multiplier,
+    city: p.city, multiplier: p.multiplier, period: p.period, label: p.label,
+    driversNearby: p.driversNearby, zoneLabel: p.zoneLabel,
     petrolPrice: p.petrolPrice,
     economyPerKmFactor: p.economyPerKmFactor, economyMinFare: p.economyMinFare,
     rickshawPerKmFactor: p.rickshawPerKmFactor, rickshawMinFare: p.rickshawMinFare,
@@ -405,9 +507,11 @@ function complaintView(c){
 const round100 = n => Math.round(n / 100) * 100;
 function fareModel(base) {
   const s = db.settings;
-  const step = base <= 15000 ? 500 : base <= 40000 ? 1000 : 2000;
-  const floor = Math.round(base / step) * step;
-  const opening = Math.round(floor * (s.openingFactor || 1.4) / step) * step;
+  // Pricing v2: floor/opening rounded to nearest 100 so small multiplier
+  // moves are visible; negotiation step stays humane (250/500/1000).
+  const step = base <= 15000 ? 250 : base <= 40000 ? 500 : 1000;
+  const floor = round100(base);
+  const opening = floor + Math.round(floor * ((s.openingFactor || 1.4) - 1) / step) * step;
   return {
     floor, opening, step,
     downSteps: Math.round((opening - floor) / step), upSteps: s.fareUpSteps || 4,
@@ -531,7 +635,7 @@ function rideView(r) {
   // rider map can show the driver coming. Extra fields only — old app
   // versions ignore them, so this stays backward compatible.
   const view = Object.assign({}, r);
-  delete view.pricingMultiplier; delete view.pricingLabel; // admin-only
+  delete view.pricingMultiplier; // factor detail admin-only; pricingLabel is public
   delete view.cancelFee; // hidden from rider at cancel time (هاشم)
   view.waiting = waitingInfo(r);
   if (!Number.isFinite(view.agreedPrice) && view.finalPrice != null)
@@ -633,8 +737,8 @@ const server = http.createServer(async (req, res) => {
   try {
     // health + public config
     if (p === '/api/health') return send(res, 200, { ok: true, app: 'nile-go', time: now() });
-    if (p === '/api/pricing') return send(res, 200, { pricing: publicPricing(url.searchParams.get('city') || 'madani') });
-    if (p === '/api/config') return send(res, 200, { pricing: publicPricing(url.searchParams.get('city') || 'madani'), verification: verificationPublic(), waiting: { freeMinutes: db.settings.waitingFreeMinutes, feePerMinute: db.settings.waitingFeePerMinute } });
+    if (p === '/api/pricing') return send(res, 200, { pricing: publicPricing(url.searchParams.get('city') || 'madani', { lat: url.searchParams.get('lat'), lng: url.searchParams.get('lng'), cls: url.searchParams.get('cls') }) });
+    if (p === '/api/config') return send(res, 200, { pricing: publicPricing(url.searchParams.get('city') || 'madani', { lat: url.searchParams.get('lat'), lng: url.searchParams.get('lng'), cls: url.searchParams.get('cls') }), verification: verificationPublic(), waiting: { freeMinutes: db.settings.waitingFreeMinutes, feePerMinute: db.settings.waitingFeePerMinute } });
 
 
     // WhatsApp verification: start + status (public, code is the proof)
@@ -1343,7 +1447,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (!(km > 0)) return send(res, 400, { error: 'distanceKm must be positive' });
       const rideCity = normCity(b.city);
-      const pricing = pricingFor(rideCity);
+      const pricing = pricingFor(rideCity, { lat: hasCoords ? fromLat : null, lng: hasCoords ? fromLng : null, cls });
       let base = suggestedFare(cls, km, pricing.multiplier);
       let model = fareModel(base);
       const offer = Math.round(Number(b.offerPrice));
@@ -1352,7 +1456,7 @@ const server = http.createServer(async (req, res) => {
         // Multiplier may have ticked between the rider seeing the fare and
         // sending it; accept the fare they actually saw (bounded sanity).
         const cm = Number(b.pricingMultiplier);
-        if (Number.isFinite(cm) && cm >= 0.8 && cm <= 2) {
+        if (Number.isFinite(cm) && cm >= 0.85 && cm <= 1.65) {
           const altBase = suggestedFare(cls, km, cm);
           const altModel = fareModel(altBase);
           if (validUnder(altModel)) { base = altBase; model = altModel; }
@@ -1731,4 +1835,4 @@ document.getElementById('k').value=localStorage.ngk||'';if(localStorage.ngk)load
 }
 
 if (require.main === module) server.listen(PORT, () => console.log('Nile Go backend listening on :' + PORT));
-module.exports = { pricingFor, timePricing, demandFactor, khartoumHour, suggestedFare, fareModel };
+module.exports = { pricingFor, timePricing, timeCurveFactor, pricingAnchors, demandFactor, zoneFactor, khartoumHour, khartoumParts, suggestedFare, fareModel };
