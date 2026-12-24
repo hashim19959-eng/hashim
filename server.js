@@ -275,7 +275,7 @@ function pricingFor(city, opts) {
   const hasCoords = Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
   const cls = opts.cls === 'rickshaw' || opts.cls === 'economy' ? opts.cls : null;
   // Supply: online + approved + not suspended, same city (+class if asked).
-  const pool = db.users.filter(u => u.role === 'driver' && u.online
+  const pool = db.users.filter(u => isWorkingFresh(u)
     && approvalStatus(u) === 'approved' && !isSuspended(u)
     && normCity(u.city) === city && (!cls || (u.vehicleClass === 'rickshaw' ? 'rickshaw' : 'economy') === cls));
   const cutoff = Date.now() - 90 * 1000;
@@ -596,10 +596,80 @@ function readBody(req, limit) {
     req.on('end', () => { try { resolve(JSON.parse(data || '{}')); } catch (e) { resolve({}); } });
   });
 }
+// PRESENCE-START (pure functions; extracted by work/test_presence.js)
+// Online presence (هاشم 2026-12-25): a connected RIDER showed ⚪ in admin
+// because «online» only meant a captain's work toggle. Presence is now
+// lastSeenAt, refreshed by any authenticated request + a 30s app heartbeat
+// (POST /api/presence/ping). Writes are throttled to one per 20s per user
+// (JSON-file storage). A captain also counts present while his live GPS
+// is fresh. The captain work toggle stays u.online internally and is
+// exposed to admin as workingOnline — pricing/live-map are untouched.
+const PRESENCE_WINDOW_MS = 120 * 1000;
+const PRESENCE_WRITE_MS = 20 * 1000;
+function touchPresence(u, nowMs) {
+  if (!u) return false;
+  const t = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const prev = Date.parse(u.lastSeenAt || '');
+  if (Number.isFinite(prev) && t - prev < PRESENCE_WRITE_MS) return false;
+  u.lastSeenAt = new Date(t).toISOString();
+  return true;
+}
+function isPresent(u, nowMs) {
+  if (!u) return false;
+  const t = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const seen = Date.parse(u.lastSeenAt || '');
+  if (Number.isFinite(seen) && t - seen <= PRESENCE_WINDOW_MS) return true;
+  if (u.role === 'driver' && u.online && u.location) {
+    const loc = Date.parse(u.location.updatedAt || '');
+    if (Number.isFinite(loc) && t - loc <= PRESENCE_WINDOW_MS) return true;
+  }
+  return false;
+}
+// A captain is WORKING only while his work heartbeat is fresh (<120s):
+// workSeenAt is refreshed by starting work, polling requests, sending GPS
+// and the app heartbeat *while already working*. Closing the app used to
+// leave u.online=true forever (هاشم 2026-12-25: «الكابتن هاشم ما قام
+// اتصل فجايب انه اتصل كيف») — now stale work expires and a presence ping
+// or reopening the app can never revive it; he must press start again.
+// Legacy captains with no workSeenAt yet count only on fresh GPS.
+function isWorkingFresh(u, nowMs) {
+  if (!u || u.role !== 'driver' || !u.online) return false;
+  const t = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const work = Date.parse(u.workSeenAt || '');
+  if (Number.isFinite(work)) return t - work <= PRESENCE_WINDOW_MS;
+  const loc = u.location ? Date.parse(u.location.updatedAt || '') : NaN;
+  return Number.isFinite(loc) && t - loc <= PRESENCE_WINDOW_MS;
+}
+function touchWork(u, nowMs) {
+  if (!u || u.role !== 'driver' || !u.online) return false;
+  const t = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const prev = Date.parse(u.workSeenAt || '');
+  if (Number.isFinite(prev) && t - prev < PRESENCE_WRITE_MS) return false;
+  u.workSeenAt = new Date(t).toISOString();
+  return true;
+}
+function expireStaleDrivers(users, nowMs) {
+  let changed = false;
+  (users || []).forEach(u => {
+    if (u.role === 'driver' && u.online && !isWorkingFresh(u, nowMs)) {
+      u.online = false; changed = true;
+    }
+  });
+  return changed;
+}
+function presenceFields(u, nowMs) {
+  const present = isPresent(u, nowMs);
+  return { online: present, presenceOnline: present,
+    workingOnline: isWorkingFresh(u, nowMs),
+    lastSeenAt: u.lastSeenAt || null };
+}
+// PRESENCE-END
 function authUser(req) {
   const h = req.headers['authorization'] || '';
   const token = h.replace(/^Bearer\s+/i, '');
-  return db.users.find(u => u.token && u.token === token) || null;
+  const u = db.users.find(x => x.token && x.token === token) || null;
+  if (u && touchPresence(u)) save();
+  return u;
 }
 
 // «فريق نيل قو» counts (هاشم 2026-12-22: «عارف كم موظف عندي شغال في
@@ -628,7 +698,9 @@ function teamCounts() {
     driversApproved: drivers.filter(u => approvalStatus(u) === 'approved').length,
     driversPending: drivers.filter(u => approvalStatus(u) === 'pending').length,
     driversRejected: drivers.filter(u => approvalStatus(u) === 'rejected').length,
-    driversOnline: drivers.filter(u => u.online).length,
+    driversOnline: drivers.filter(u => isWorkingFresh(u)).length,
+    driversPresent: drivers.filter(u => isPresent(u)).length,
+    ridersOnline: riders.filter(u => isPresent(u)).length,
     driversOnTrip: onTrip.size,
     driversNewToday: drivers.filter(isToday).length,
     driversNewWeek: drivers.filter(isWeek).length,
@@ -646,7 +718,7 @@ function publicUser(u) {
   if (u.phone) unifyCanonicalName(db.users, u.phone);
   // Photos + application details are admin-only (and the driver's own):
   // never in public/rider views or the admin users list.
-  const { token, photoSelf, photoVehicle, photoLicense, email,
+  const { token, photoSelf, photoVehicle, photoLicense, email, lastSeenAt,
           age, address, licenseNumber, vehicleModel, vehicleYear, ...rest } = u;
   return rest;
 }
@@ -656,20 +728,21 @@ function riderSelfView(u) {
 }
 function driverSelfView(u) {
   return Object.assign(publicUser(u), { email: u.email || '', verified: !!u.verified,
-    application: applicationView(u), approval: approvalView(u) });
+    application: applicationView(u), approval: approvalView(u) },
+    presenceFields(u), { online: isWorkingFresh(u) });
 }
 function adminUser(u) {
   return Object.assign(publicUser(u), { email: u.email || '', balance: driverBalance(u),
     approval: approvalView(u), application: applicationView(u),
     approvalStatus: u.role === 'driver' ? approvalStatus(u) : null,
     verified: !!u.verified, suspended: isSuspended(u),
-    online: !!u.online, city: u.city || 'madani' });
+    city: u.city || 'madani' }, presenceFields(u));
 }
 // Live captains on the map (هاشم 2026-12-24): online + approved +
 // non-suspended drivers whose GPS location is fresh (<90s).
 function liveDrivers(city) {
   const cutoff = Date.now() - 90 * 1000;
-  return db.users.filter(u => u.role === 'driver' && u.online
+  return db.users.filter(u => isWorkingFresh(u)
     && approvalStatus(u) === 'approved' && !isSuspended(u)
     && u.location && Number.isFinite(u.location.lat) && Number.isFinite(u.location.lng)
     && Date.parse(u.location.updatedAt || '') >= cutoff
@@ -721,15 +794,18 @@ function normalizePhone(p) {
   let d = String(p || '').replace(/[^0-9]/g, '');
   if (d.startsWith('00249')) d = '0' + d.slice(5);
   else if (d.startsWith('249') && d.length >= 12) d = '0' + d.slice(3);
-  else if (d.length === 9 && d.startsWith('9')) d = '0' + d;
+  else if (d.length === 9 && (d.startsWith('9') || d.startsWith('1'))) d = '0' + d;
   return d;
 }
-// Sudanese mobile numbers only (هاشم 2026-12-24): 09xxxxxxxx (10 digits).
-// 05xxxxxxxx is Saudi and must be rejected for NEW registrations.
+// Sudanese mobile numbers only (هاشم 2026-12-24, corrected 2026-12-25):
+// 10 digits starting 09 (Zain/MTN) OR 01 (Sudani 011/012; 01x allowed
+// generally so a new Sudani range is never locked out). +2499…/+2491…
+// and 00249… normalize to 09…/01…. 05xxxxxxxx is Saudi and must be
+// rejected for NEW registrations.
 // Existing accounts with a bad-format number are grandfathered for LOGIN
 // only (exact name+phone match) so nobody already registered is locked out.
-const BAD_PHONE_MSG = 'اكتب رقم سوداني صحيح بيبدأ بـ 09';
-function validSudanesePhone(p) { return /^09\d{8}$/.test(normalizePhone(p)); }
+const BAD_PHONE_MSG = 'اكتب رقم سوداني صحيح بيبدأ بـ 09 أو 01';
+function validSudanesePhone(p) { return /^0[19]\d{8}$/.test(normalizePhone(p)); }
 // Per-person ride outcome for admin «الناس المسجلة» (هاشم 2026-12-24):
 // summary only — counts + last ride, never the full rides list per user.
 const RIDE_STATUS_AR = { completed: 'تم', cancelled: 'اتلغى', open: 'مستني كابتن',
@@ -888,6 +964,10 @@ function expireVerifications() {
   });
 }
 
+
+const PRIVACY_HTML = "<!DOCTYPE html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>\u0633\u064a\u0627\u0633\u0629 \u0627\u0644\u062e\u0635\u0648\u0635\u064a\u0629 \u2014 \u0646\u064a\u0644 \u0642\u0648</title>\n<style>body{font-family:sans-serif;max-width:760px;margin:24px auto;padding:0 16px;line-height:1.9;color:#123}</style>\n</head><body>\n<h1>\u0633\u064a\u0627\u0633\u0629 \u0627\u0644\u062e\u0635\u0648\u0635\u064a\u0629 \u2014 \u0646\u064a\u0644 \u0642\u0648 (Nile Go)</h1>\n<p>\u0622\u062e\u0631 \u062a\u062d\u062f\u064a\u062b: 24 \u062f\u064a\u0633\u0645\u0628\u0631 2026</p>\n<h2>\u0627\u0644\u0628\u064a\u0627\u0646\u0627\u062a \u0627\u0644\u0628\u0646\u062c\u0645\u0639\u0647\u0627</h2>\n<ul><li>\u0627\u0644\u0627\u0633\u0645 \u0648\u0631\u0642\u0645 \u0627\u0644\u062a\u0644\u0641\u0648\u0646 \u0648\u0627\u0644\u0625\u064a\u0645\u064a\u0644 \u0648\u0627\u0644\u0645\u062f\u064a\u0646\u0629 \u0639\u0646\u062f \u0625\u0646\u0634\u0627\u0621 \u0627\u0644\u062d\u0633\u0627\u0628.</li>\n<li>\u0627\u0644\u0645\u0648\u0642\u0639 \u0627\u0644\u062c\u063a\u0631\u0627\u0641\u064a \u0623\u062b\u0646\u0627\u0621 \u0637\u0644\u0628 \u0627\u0644\u0645\u0634\u0648\u0627\u0631 \u0648\u0644\u0644\u0643\u0627\u0628\u062a\u0646 \u0623\u062b\u0646\u0627\u0621 \u0645\u0627 \u0647\u0648 \u0645\u062a\u0627\u062d/\u0641\u064a \u0645\u0634\u0648\u0627\u0631\u060c \u0639\u0634\u0627\u0646 \u0646\u0648\u0631\u064a \u0627\u0644\u0639\u0631\u0628\u0627\u062a \u0627\u0644\u0642\u0631\u064a\u0628\u0629 \u0648\u0646\u0648\u0635\u0644 \u0627\u0644\u0637\u0631\u0641\u064a\u0646.</li>\n<li>\u0644\u0644\u0643\u0628\u0627\u062a\u0646: \u0635\u0648\u0631 \u0634\u062e\u0635\u064a\u0629 \u0648\u0635\u0648\u0631\u0629 \u0627\u0644\u0639\u0631\u0628\u064a\u0629 \u0648\u0627\u0644\u0631\u062e\u0635\u0629 \u0648\u0628\u064a\u0627\u0646\u0627\u062a \u0627\u0644\u0639\u0631\u0628\u064a\u0629 \u0648\u0627\u0644\u0644\u0648\u062d\u0629\u060c \u0644\u0645\u0631\u0627\u062c\u0639\u0629 \u0627\u0644\u0627\u0646\u0636\u0645\u0627\u0645.</li>\n<li>\u0633\u062c\u0644 \u0627\u0644\u0645\u0634\u0627\u0648\u064a\u0631 \u0648\u0627\u0644\u0623\u0633\u0639\u0627\u0631 \u0648\u0627\u0644\u062a\u0642\u064a\u064a\u0645\u0627\u062a \u0648\u0627\u0644\u0634\u0643\u0627\u0648\u0649.</li>\n<li>\u0628\u064a\u0627\u0646\u0627\u062a \u0627\u0644\u0645\u062d\u0641\u0638\u0629 \u0648\u0634\u062d\u0646 \u0628\u0646\u0643\u0643 (\u0627\u0644\u0645\u0628\u0644\u063a \u0648\u0635\u0648\u0631\u0629 \u0627\u0644\u062a\u062d\u0648\u064a\u0644) \u0644\u062a\u0623\u0643\u064a\u062f \u0627\u0644\u0634\u062d\u0646.</li></ul>\n<h2>\u0644\u064a\u0647 \u0628\u0646\u0633\u062a\u062e\u062f\u0645\u0647\u0627</h2>\n<p>\u062a\u0634\u063a\u064a\u0644 \u062e\u062f\u0645\u0629 \u0627\u0644\u0645\u0634\u0627\u0648\u064a\u0631\u060c \u0645\u0637\u0627\u0628\u0642\u0629 \u0627\u0644\u0631\u0627\u0643\u0628 \u0648\u0627\u0644\u0643\u0627\u0628\u062a\u0646\u060c \u062d\u0633\u0627\u0628 \u0627\u0644\u0633\u0639\u0631\u060c \u0627\u0644\u0623\u0645\u0627\u0646 \u0648\u0645\u0646\u0639 \u0627\u0644\u0627\u062d\u062a\u064a\u0627\u0644\u060c \u062f\u0639\u0645 \u0627\u0644\u0645\u0633\u062a\u062e\u062f\u0645\u060c \u0648\u062a\u062d\u0633\u064a\u0646 \u0627\u0644\u062e\u062f\u0645\u0629.</p>\n<h2>\u0627\u0644\u0645\u0634\u0627\u0631\u0643\u0629</h2>\n<p>\u0645\u0627 \u0628\u0646\u0628\u064a\u0639 \u0628\u064a\u0627\u0646\u0627\u062a\u0643. \u0628\u0646\u0634\u0627\u0631\u0643 \u0628\u0633 \u0627\u0644\u0644\u0627\u0632\u0645 \u0644\u0644\u0645\u0634\u0648\u0627\u0631: \u0627\u0644\u0631\u0627\u0643\u0628 \u0628\u064a\u0634\u0648\u0641 \u0627\u0633\u0645 \u0627\u0644\u0643\u0627\u0628\u062a\u0646 \u0648\u0639\u0631\u0628\u064a\u062a\u0647 \u0648\u0644\u0648\u062d\u062a\u0647 \u0648\u0645\u0648\u0642\u0639\u0647 \u0623\u062b\u0646\u0627\u0621 \u0627\u0644\u0645\u0634\u0648\u0627\u0631\u060c \u0648\u0627\u0644\u0643\u0627\u0628\u062a\u0646 \u0628\u064a\u0634\u0648\u0641 \u0627\u0633\u0645 \u0627\u0644\u0631\u0627\u0643\u0628 \u0648\u0646\u0642\u0637\u062a\u064a \u0627\u0644\u0627\u0646\u0637\u0644\u0627\u0642 \u0648\u0627\u0644\u0648\u0635\u0648\u0644. \u0645\u0645\u0643\u0646 \u0646\u0634\u0627\u0631\u0643 \u0645\u0639 \u0645\u0632\u0648\u062f\u064a \u0627\u0633\u062a\u0636\u0627\u0641\u0629 \u0648\u062e\u062f\u0645\u0627\u062a \u0631\u0633\u0627\u0626\u0644/\u0648\u0627\u062a\u0633\u0627\u0628 \u0644\u062a\u0634\u063a\u064a\u0644 \u0627\u0644\u062e\u062f\u0645\u0629\u060c \u0623\u0648 \u0644\u0648 \u0627\u0644\u0642\u0627\u0646\u0648\u0646 \u0637\u0644\u0628.</p>\n<h2>\u0627\u0644\u062d\u0641\u0638 \u0648\u0627\u0644\u062d\u0630\u0641</h2>\n<p>\u0628\u0646\u062d\u062a\u0641\u0638 \u0628\u0627\u0644\u0628\u064a\u0627\u0646\u0627\u062a \u0637\u0648\u0644 \u0645\u0627 \u062d\u0633\u0627\u0628\u0643 \u0634\u063a\u0627\u0644 \u0648\u0644\u0644\u0623\u063a\u0631\u0627\u0636 \u0627\u0644\u0642\u0627\u0646\u0648\u0646\u064a\u0629 \u0648\u0627\u0644\u0645\u062d\u0627\u0633\u0628\u064a\u0629. \u0644\u062d\u0630\u0641 \u062d\u0633\u0627\u0628\u0643 \u0648\u0628\u064a\u0627\u0646\u0627\u062a\u0643 \u062a\u0648\u0627\u0635\u0644 \u0645\u0639\u0627\u0646\u0627 \u0639\u0644\u0649: [CONTACT_EMAIL] \u0623\u0648 \u0648\u0627\u062a\u0633\u0627\u0628 [CONTACT_WHATSAPP] \u0648\u062d\u0646\u062d\u0630\u0641\u0647\u0627 \u062e\u0644\u0627\u0644 30 \u064a\u0648\u0645 \u0645\u0627 \u0639\u062f\u0627 \u0645\u0627 \u064a\u0644\u0632\u0645 \u0642\u0627\u0646\u0648\u0646\u064a\u064b\u0627.</p>\n<h2>\u0627\u0644\u0623\u0645\u0627\u0646</h2>\n<p>\u0627\u0644\u0627\u062a\u0635\u0627\u0644 \u0645\u0634\u0641\u0631 (HTTPS)\u060c \u0648\u0627\u0644\u0648\u0635\u0648\u0644 \u0644\u0628\u064a\u0627\u0646\u0627\u062a \u0627\u0644\u0625\u062f\u0627\u0631\u0629 \u0628\u0645\u0641\u062a\u0627\u062d \u062e\u0627\u0635.</p>\n<h2>\u0627\u0644\u0623\u0637\u0641\u0627\u0644</h2><p>\u0627\u0644\u062e\u062f\u0645\u0629 \u0645\u0627 \u0645\u0648\u062c\u0647\u0629 \u0644\u0645\u0646 \u0647\u0645 \u062f\u0648\u0646 18 \u0633\u0646\u0629.</p>\n<h2>\u0627\u0644\u062a\u0648\u0627\u0635\u0644</h2><p>[CONTACT_EMAIL] \u2014 [CONTACT_WHATSAPP]</p>\n<hr dir=\"ltr\">\n<div dir=\"ltr\" style=\"text-align:left\">\n<h1>Privacy Policy \u2014 Nile Go</h1><p>Last updated: 24 December 2026</p>\n<h2>Data we collect</h2><ul>\n<li>Name, phone number, email and city when you create an account.</li>\n<li>Location while requesting a ride, and for captains while available/on a trip, to show nearby vehicles and connect rider and captain.</li>\n<li>For captains: profile, vehicle and licence photos, vehicle and plate details, for join-request review.</li>\n<li>Ride history, fares, ratings and complaints.</li>\n<li>Wallet and Bankak top-up data (amount and transfer screenshot) to confirm top-ups.</li></ul>\n<h2>Why</h2><p>To operate rides, match riders and captains, calculate fares, safety and fraud prevention, support, and improve the service.</p>\n<h2>Sharing</h2><p>We do not sell your data. We share only what a ride needs: the rider sees the captain's name, vehicle, plate and live location during the ride; the captain sees the rider's name and pickup/drop-off points. We may use hosting and messaging/WhatsApp providers to run the service, or disclose if legally required.</p>\n<h2>Retention &amp; deletion</h2><p>We keep data while your account is active and for legal/accounting needs. To delete your account and data contact [CONTACT_EMAIL] or WhatsApp [CONTACT_WHATSAPP]; we delete within 30 days except legally required records.</p>\n<h2>Security</h2><p>Encrypted connection (HTTPS); admin data protected by a private key.</p>\n<h2>Children</h2><p>The service is not directed at under-18s.</p>\n<h2>Contact</h2><p>[CONTACT_EMAIL] \u2014 [CONTACT_WHATSAPP]</p></div>\n</body></html>";
+const TERMS_HTML = "<!DOCTYPE html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>\u0634\u0631\u0648\u0637 \u0627\u0644\u0627\u0633\u062a\u062e\u062f\u0627\u0645 \u2014 \u0646\u064a\u0644 \u0642\u0648</title>\n<style>body{font-family:sans-serif;max-width:760px;margin:24px auto;padding:0 16px;line-height:1.9;color:#123}</style></head><body>\n<h1>\u0634\u0631\u0648\u0637 \u0627\u0644\u0627\u0633\u062a\u062e\u062f\u0627\u0645 \u2014 \u0646\u064a\u0644 \u0642\u0648</h1><p>\u0622\u062e\u0631 \u062a\u062d\u062f\u064a\u062b: 24 \u062f\u064a\u0633\u0645\u0628\u0631 2026</p>\n<ul><li>\u0646\u064a\u0644 \u0642\u0648 \u0645\u0646\u0635\u0629 \u0628\u062a\u0631\u0628\u0637 \u0627\u0644\u0631\u0627\u0643\u0628 \u0628\u0627\u0644\u0643\u0627\u0628\u062a\u0646\u061b \u0639\u0642\u062f \u0627\u0644\u0645\u0634\u0648\u0627\u0631 \u0628\u064a\u0646 \u0627\u0644\u0631\u0627\u0643\u0628 \u0648\u0627\u0644\u0643\u0627\u0628\u062a\u0646.</li>\n<li>\u0627\u0644\u0633\u0639\u0631 \u0627\u0644\u0628\u064a\u062a\u0641\u0642 \u0639\u0644\u064a\u0647 \u0641\u064a \u0627\u0644\u062a\u0637\u0628\u064a\u0642 \u0647\u0648 \u0633\u0639\u0631 \u0627\u0644\u0645\u0634\u0648\u0627\u0631\u060c \u0648\u0631\u0633\u0648\u0645 \u0627\u0644\u0627\u0646\u062a\u0638\u0627\u0631 \u0628\u0639\u062f \u0627\u0644\u062f\u0642\u0627\u0626\u0642 \u0627\u0644\u0645\u062c\u0627\u0646\u064a\u0629 \u0628\u062a\u062a\u0636\u0627\u0641 \u062d\u0633\u0628 \u0627\u0644\u0645\u0639\u0644\u0646.</li>\n<li>\u0627\u0644\u0643\u0627\u0628\u062a\u0646 \u0645\u0633\u0624\u0648\u0644 \u0639\u0646 \u0631\u062e\u0635\u062a\u0647 \u0648\u0639\u0631\u0628\u064a\u062a\u0647 \u0648\u0633\u0644\u0627\u0645\u0629 \u0627\u0644\u0645\u0634\u0648\u0627\u0631\u060c \u0648\u0627\u0644\u0631\u0627\u0643\u0628 \u0645\u0633\u0624\u0648\u0644 \u0639\u0646 \u0635\u062d\u0629 \u0646\u0642\u0637\u0629 \u0627\u0644\u0627\u0646\u0637\u0644\u0627\u0642.</li>\n<li>\u0627\u0644\u0625\u0644\u063a\u0627\u0621 \u0627\u0644\u0645\u062a\u0643\u0631\u0631 \u0623\u0648 \u0627\u0644\u0633\u0644\u0648\u0643 \u0627\u0644\u0645\u0633\u064a\u0621 \u0645\u0645\u0643\u0646 \u064a\u0624\u062f\u064a \u0644\u0625\u064a\u0642\u0627\u0641 \u0627\u0644\u062d\u0633\u0627\u0628 \u0628\u0639\u062f \u0645\u0631\u0627\u062c\u0639\u0629 \u0627\u0644\u0634\u0643\u0627\u0648\u0649.</li>\n<li>\u0639\u0645\u0648\u0644\u0629 \u0627\u0644\u0645\u0646\u0635\u0629 \u0639\u0644\u0649 \u0627\u0644\u0643\u0627\u0628\u062a\u0646 3% \u0645\u0646 \u0627\u0644\u0645\u0634\u0648\u0627\u0631 \u0627\u0644\u062a\u0645.</li>\n<li>\u0644\u0644\u062a\u0648\u0627\u0635\u0644: [CONTACT_EMAIL] \u2014 [CONTACT_WHATSAPP]</li></ul>\n<hr dir=\"ltr\"><div dir=\"ltr\" style=\"text-align:left\"><h1>Terms of Use \u2014 Nile Go</h1>\n<ul><li>Nile Go connects riders and captains; the ride contract is between them.</li>\n<li>The fare agreed in the app is the ride fare; waiting fees after the free minutes are added as shown.</li>\n<li>Captains are responsible for their licence, vehicle and ride safety; riders for a correct pickup point.</li>\n<li>Repeated cancellations or abusive behaviour may lead to suspension after complaint review.</li>\n<li>Platform commission is 3% of completed rides, charged to the captain.</li>\n<li>Contact: [CONTACT_EMAIL] \u2014 [CONTACT_WHATSAPP]</li></ul></div></body></html>";
+
 // ---------- routes ----------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
@@ -895,6 +975,10 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') return send(res, 204, {});
   try {
     // health + public config
+    if (p === '/privacy' || p === '/terms') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(p === '/privacy' ? PRIVACY_HTML : TERMS_HTML);
+    }
     if (p === '/api/health') return send(res, 200, { ok: true, app: 'nile-go', time: now() });
     if (p === '/api/pricing') return send(res, 200, { pricing: publicPricing(url.searchParams.get('city') || 'madani', { lat: url.searchParams.get('lat'), lng: url.searchParams.get('lng'), cls: url.searchParams.get('cls') }) });
     if (p === '/api/config') return send(res, 200, { pricing: publicPricing(url.searchParams.get('city') || 'madani', { lat: url.searchParams.get('lat'), lng: url.searchParams.get('lng'), cls: url.searchParams.get('cls') }), verification: verificationPublic(), waiting: { freeMinutes: db.settings.waitingFreeMinutes, feePerMinute: db.settings.waitingFeePerMinute } });
@@ -1015,7 +1099,8 @@ const server = http.createServer(async (req, res) => {
           users: db.users.length,
           riders: db.users.filter(u => u.role === 'rider').length,
           drivers: db.users.filter(u => u.role === 'driver').length,
-          driversOnline: db.users.filter(u => u.role === 'driver' && u.online).length,
+          driversOnline: db.users.filter(u => isWorkingFresh(u)).length,
+          ridersOnline: db.users.filter(u => u.role === 'rider' && isPresent(u)).length,
           rides: db.rides.length,
           ridesCompleted: done.length,
           ridesCancelled: db.rides.filter(r => r.status === 'cancelled').length,
@@ -1070,12 +1155,15 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { ok: true, status: v.status });
       }
       if (p === '/api/admin/rides') return send(res, 200, { rides: db.rides.slice(-200).reverse() });
-      if (p === '/api/admin/users') return send(res, 200, { users: db.users.map(u => Object.assign(
+      if (p === '/api/admin/users') {
+        if (expireStaleDrivers(db.users)) save();
+        return send(res, 200, { users: db.users.map(u => Object.assign(
         u.role === 'driver' ? adminUser(u)
-          : Object.assign(publicUser(u), { email: u.email || '', verified: !!u.verified, suspended: isSuspended(u), online: !!u.online, city: u.city || 'madani' }),
-        { phoneValid: validSudanesePhone(u.phone), rideSummary: rideSummaryForUser(u, db.rides),
+          : Object.assign(publicUser(u), { email: u.email || '', verified: !!u.verified, suspended: isSuspended(u), city: u.city || 'madani' }),
+        Object.assign(presenceFields(u), { phoneValid: validSudanesePhone(u.phone), rideSummary: rideSummaryForUser(u, db.rides),
           rolesForPhone: db.users.filter(x => x.phone === u.phone).map(x => x.role),
-          bothRoles: db.users.some(x => x.phone === u.phone && x.role !== u.role) })) });
+          bothRoles: db.users.some(x => x.phone === u.phone && x.role !== u.role) }))) });
+      }
       if (p === '/api/admin/drivers/live' && req.method === 'GET') {
         return send(res, 200, { drivers: liveDrivers(url.searchParams.get('city') || '')
           .map(u => liveDriverView(u, true)) });
@@ -1356,7 +1444,7 @@ const server = http.createServer(async (req, res) => {
       // Keep the existing token so logging in again does not kick the
       // user's other session; only mint one when there is none.
       if (!u.token) u.token = crypto.randomBytes(24).toString('hex');
-      save();
+      touchPresence(u); save();
       const nameLocked = normalizeName(b.name) !== normalizeName(canonical);
       return send(res, 200, { token: u.token, alreadyRegistered: true,
         nameLocked, canonicalName: canonical,
@@ -1394,7 +1482,7 @@ const server = http.createServer(async (req, res) => {
       if (!['pending','approved','rejected'].includes(u.approvalStatus)) u.approvalStatus = 'pending';
       const canonical = unifyCanonicalName(db.users, phone).name;
       if (!u.token) u.token = crypto.randomBytes(24).toString('hex');
-      save();
+      touchPresence(u); save();
       return send(res, 200, { token: u.token, alreadyRegistered: true,
         nameLocked: normalizeName(b.name || canonical) !== normalizeName(canonical),
         canonicalName: canonical, user: driverSelfView(u) });
@@ -1460,6 +1548,7 @@ const server = http.createServer(async (req, res) => {
       const alreadyRegistered = phoneAccounts.length > 0;
       if (!u) {
         u = { id: id(), role: b.role, name: b.name, phone: b.phone, createdAt: now(),
+              lastSeenAt: now(),
               rating: 5.0, ratingCount: 0, online: false,
               city: normCity(b.city),
               // Accepted without a code only because verification was off:
@@ -1500,7 +1589,7 @@ const server = http.createServer(async (req, res) => {
         u.verified = true; u.verificationStatus = 'verified'; u.verifiedAt = now();
       }
       if (!u.token) u.token = crypto.randomBytes(24).toString('hex');
-      save();
+      touchPresence(u); save();
       const nameLocked = normalizeName(b.name) !== normalizeName(unified.name);
       return send(res, 200, { token: u.token, alreadyRegistered,
         nameLocked, canonicalName: unified.name,
@@ -1511,6 +1600,19 @@ const server = http.createServer(async (req, res) => {
 
     const me = authUser(req);
     if (!me) return send(res, 401, { error: 'login required' });
+    // Presence heartbeat (rider+driver apps, every 30s while open).
+    // authUser() above already refreshed lastSeenAt (throttled write).
+    if (p === '/api/presence/ping' && req.method === 'POST') {
+      const b = await readBody(req).catch(() => ({}));
+      // Heartbeat keeps a working captain working; it never revives
+      // expired work (stale captain must press «ابدأ الشغل» again).
+      if (b && b.working && isWorkingFresh(me) && touchWork(me)) save();
+      else if (me.role === 'driver' && me.online && !isWorkingFresh(me)) {
+        me.online = false; save();
+      }
+      return send(res, 200, { ok: true, online: true,
+        workingOnline: isWorkingFresh(me), lastSeenAt: me.lastSeenAt || null });
+    }
     if (p === '/api/me') {
       unifyCanonicalName(db.users, me.phone);
       return send(res, 200, { user: me.role === 'driver' ? driverSelfView(me) : riderSelfView(me) });
@@ -1645,8 +1747,11 @@ const server = http.createServer(async (req, res) => {
       if (b.online && approvalStatus(me) !== 'approved') return notApproved(res, me);
       if (b.online && driverBalance(me) < db.settings.minDriverBalance)
         return insufficient(res, me, db.settings.minDriverBalance, 'اشحن رصيدك الأول عشان تبدأ الشغل.');
-      me.online = !!b.online; if (b.city) me.city = normCity(b.city); save();
-      return send(res, 200, { online: me.online, wallet: walletView(me) });
+      me.online = !!b.online; if (b.city) me.city = normCity(b.city);
+      if (me.online) { me.workSeenAt = now(); touchPresence(me); }
+      save();
+      return send(res, 200, { online: me.online, workingOnline: isWorkingFresh(me),
+        wallet: walletView(me) });
     }
 
     // driver live location (GPS): sent every ~5s while online / on a trip.
@@ -1657,7 +1762,9 @@ const server = http.createServer(async (req, res) => {
       const lat = Number(b.lat), lng = Number(b.lng);
       if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180)
         return send(res, 400, { error: 'lat/lng required' });
+      const wasWorking = isWorkingFresh(me);
       me.location = { lat, lng, updatedAt: now() };
+      if (wasWorking) touchWork(me);
       save();
       return send(res, 200, { ok: true, location: me.location });
     }
@@ -1665,6 +1772,11 @@ const server = http.createServer(async (req, res) => {
     // driver: open requests matching class (+city when set)
     if (p === '/api/driver/requests' && req.method === 'GET') {
       if (me.role !== 'driver') return send(res, 403, { error: 'drivers only' });
+      if (!isWorkingFresh(me)) {
+        if (me.online) { me.online = false; save(); }
+        return send(res, 200, { requests: [], workingOnline: false });
+      }
+      if (touchWork(me)) save();
       const list = db.rides.filter(r => r.status === 'open'
         && r.vehicleClass === me.vehicleClass
         && normCity(r.city) === normCity(me.city)
@@ -1783,6 +1895,12 @@ const server = http.createServer(async (req, res) => {
         }
         if (isSuspended(me)) return suspendedResponse(res, me);
         if (approvalStatus(me) !== 'approved') return notApproved(res, me);
+        if (!isWorkingFresh(me)) {
+          if (me.online) { me.online = false; save(); }
+          return send(res, 409, { code: 'driver_offline',
+            error: 'إنت ما شغال هسي يا كابتن. دوس «ابدأ الشغل» الأول وبعدها اقبل المشوار.' });
+        }
+        if (touchWork(me)) save();
         const price = Math.round(Number(b.price) || ride.offerPrice);
         const model = fareModel(ride.basePrice || ride.floorPrice || Math.round(ride.suggestedPrice / (db.settings.openingFactor || 1.4) / (ride.step || 500)) * (ride.step || 500));
         const bounds = model;
@@ -1819,6 +1937,11 @@ const server = http.createServer(async (req, res) => {
           return send(res, 409, { error: 'السائق ده حسابه موقوف من الإدارة دلوقتي، اختر عرض سائق تاني من فضلك.', code: 'suspended' });
         if (!chosenDriver || approvalStatus(chosenDriver) !== 'approved')
           return send(res, 409, { error: 'السائق ده لسه ما اتوافقش عليه من الإدارة، اختر عرض سائق تاني من فضلك.', code: 'not_approved' });
+        if (!isWorkingFresh(chosenDriver)) {
+          chosenDriver.online = false; offer.status = 'expired'; save();
+          return send(res, 409, { code: 'driver_offline',
+            error: 'الكابتن ده ما متصل هسي، اختر عرض كابتن تاني من فضلك.' });
+        }
         const commNeeded = Math.round(offer.price * commissionFor(ride.vehicleClass));
         if (!chosenDriver || driverBalance(chosenDriver) < commNeeded)
           return send(res, 409, { error: 'السائق ده رصيده ما يكفيش عمولة المشوار دلوقتي، اختر عرض سائق تاني من فضلك.', code: 'insufficient_balance' });
@@ -2083,7 +2206,7 @@ async function load(manual){
     document.getElementById('due').innerHTML=due.length?'<table><tr><th>السائق</th><th>مشاوير مكتملة</th><th>المستحق عليك 3% (جنيه)</th></tr>'+
       due.map(function(d){return '<tr><td>'+esc(d.driverName)+'<br><small dir="ltr">'+esc(d.driverPhone||'')+'</small></td><td>'+d.trips+'</td><td><b>'+fmt(d.commissionDue)+'</b></td></tr>'}).join('')+'</table>'
       :'<div class="card">لسه مافي مشاوير مكتملة.</div>';
-    var online=users.filter(function(u){return u.role==='driver'&&u.online});
+    var online=users.filter(function(u){return u.role==='driver'&&(u.workingOnline!=null?u.workingOnline:u.online)});
     document.getElementById('online').innerHTML=online.length?'<table><tr><th>السائق</th><th>المركبة</th><th>المدينة</th><th>التلفون</th></tr>'+
       online.map(function(u){return '<tr><td>🟢 '+esc(u.name)+'</td><td>'+cls(u.vehicleClass)+' '+esc(u.vehicle||'')+' '+esc(u.plate||'')+'</td><td>'+esc(CITY[u.city]||u.city||'')+'</td><td dir="ltr">'+esc(u.phone||'')+'</td></tr>'}).join('')+'</table>'
       :'<div class="card">مافي سائق شغال دلوقتي.</div>';
