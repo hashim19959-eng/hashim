@@ -35,9 +35,10 @@ function defaultSettings() {
     riderOfferMinFactor: 0.60,   // absolute safety: rider offer >= 60% of opening fare
     riderOfferMaxFactor: 1.30,   // absolute safety: rider offer <= 130% of opening fare
     driverCounterMaxFactor: 1.50,// absolute safety: driver counter <= 150% of opening fare
-    openingFactor: 1.4,          // هاشم 2026-12-22: opening shown = floor x1.4 (10,000 -> 14,000); rider decrements in steps to the floor (= true/dynamic fare), never below
+    openingFactor: 1.4,          // opening shown ≈ floor x1.4; هاشم 2026-12-24: rider decrements EXACTLY 4 times, 4th press = floor (الحد الأدنى), never below
+    fareDownSteps: 4,            // exactly four decrements opening -> floor
     fareUpSteps: 4,              // rider may increment up to 4 steps above opening
-    driverCounterSteps: 6,       // driver counter cap = opening + 6 steps
+    driverCounterSteps: 4,       // driver counter cap = opening + 4 steps
     currency: 'SDG',
     // Dynamic pricing (2026-12-22, هاشم's request): fare multiplier by
     // Sudan time of day x live demand/supply. One documented place —
@@ -534,27 +535,27 @@ function complaintView(c){
 const round100 = n => Math.round(n / 100) * 100;
 function fareModel(base) {
   const s = db.settings;
-  // Pricing v2: floor/opening rounded to nearest 100 so small multiplier
-  // moves are visible; negotiation step stays humane (250/500/1000).
-  const step = base <= 15000 ? 250 : base <= 40000 ? 500 : 1000;
+  // هاشم 2026-12-24: exactly FOUR decrements. step=(opening-floor)/4 rounded
+  // to 100, opening rebuilt as floor+4*step so minus x4 = floor exactly.
+  // Must match rider/driver fareModel bit-for-bit.
   const floor = round100(base);
-  const opening = floor + Math.round(floor * ((s.openingFactor || 1.4) - 1) / step) * step;
+  const step = Math.max(100, round100(floor * ((s.openingFactor || 1.4) - 1) / 4));
+  const opening = floor + 4 * step;
   return {
     floor, opening, step,
-    downSteps: Math.round((opening - floor) / step), upSteps: s.fareUpSteps || 4,
+    downSteps: 4, upSteps: s.fareUpSteps || 4,
     min: floor,
-    max: opening + (s.fareUpSteps || 4) * step,
-    counterMax: opening + (s.driverCounterSteps || 6) * step,
+    max: opening + Math.min(4, s.fareUpSteps || 4) * step,
+    counterMax: opening + Math.min(4, s.driverCounterSteps || 4) * step,
     absMin: round100(opening * (s.riderOfferMinFactor || 0.60)),
     absMax: round100(opening * (s.riderOfferMaxFactor || 1.30)),
     absCounterMax: round100(opening * (s.driverCounterMaxFactor || 1.50))
   };
 }
 function fareBounds(suggested) { return fareModel(suggested); }
-// driver may counter up to ~30% above the rider's offer (step grid), e.g. 15,000 -> 17,000+
+// driver counter cap = opening+4 steps, same grid (هاشم 2026-12-24)
 function counterCap(ride, model) {
-  const grid = Math.ceil(ride.offerPrice * 1.30 / model.step) * model.step;
-  return Math.max(model.counterMax, grid);
+  return model.counterMax;
 }
 function onStepGrid(price, model) {
   return price >= model.floor && (price - model.floor) % model.step === 0;
