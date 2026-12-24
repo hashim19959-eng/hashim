@@ -625,15 +625,20 @@ function publicUser(u) {
   if (!u) return null;
   // Photos + application details are admin-only (and the driver's own):
   // never in public/rider views or the admin users list.
-  const { token, photoSelf, photoVehicle, photoLicense,
+  const { token, photoSelf, photoVehicle, photoLicense, email,
           age, address, licenseNumber, vehicleModel, vehicleYear, ...rest } = u;
   return rest;
 }
+// Own view: the user himself may see his email; other riders/drivers never do.
+function riderSelfView(u) {
+  return Object.assign(publicUser(u), { email: u.email || '', verified: !!u.verified });
+}
 function driverSelfView(u) {
-  return Object.assign(publicUser(u), { application: applicationView(u), approval: approvalView(u) });
+  return Object.assign(publicUser(u), { email: u.email || '', verified: !!u.verified,
+    application: applicationView(u), approval: approvalView(u) });
 }
 function adminUser(u) {
-  return Object.assign(publicUser(u), { balance: driverBalance(u),
+  return Object.assign(publicUser(u), { email: u.email || '', balance: driverBalance(u),
     approval: approvalView(u), application: applicationView(u),
     approvalStatus: u.role === 'driver' ? approvalStatus(u) : null,
     verified: !!u.verified, suspended: isSuspended(u),
@@ -698,6 +703,43 @@ function normalizePhone(p) {
   else if (d.length === 9 && d.startsWith('9')) d = '0' + d;
   return d;
 }
+// AUTH-HELPERS-START (pure functions; extracted by work/test_auth.js)
+// Name+phone login (هاشم 2026-12-24): a returning, already-accepted user
+// enters with his name and phone only — no code every time. The name check
+// is tolerant: spaces collapsed, Arabic letter variants folded
+// (ي/ى, ة/ه, إ/أ/آ/ا, ؤ/و, ئ/ي), diacritics/tatweel dropped, case-insensitive.
+function normalizeName(n) {
+  return String(n || '').toLowerCase()
+    .replace(/[\u064B-\u0652\u0640]/g, '')
+    .replace(/[إأآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+    .replace(/ؤ/g, 'و').replace(/ئ/g, 'ي')
+    .replace(/[^\p{L}\p{N} ]/gu, ' ')
+    .replace(/\s+/g, ' ').trim();
+}
+function namesMatch(a, b) {
+  const x = normalizeName(a), y = normalizeName(b);
+  return !!x && x === y;
+}
+function normalizeEmail(e) { return String(e || '').trim().toLowerCase(); }
+function validEmail(e) {
+  return /^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/.test(normalizeEmail(e));
+}
+// Grandfather rule: accounts accepted before WhatsApp verification existed
+// (or while it was off) must never be locked out of name+phone login.
+// New accounts created from now on get verificationStatus 'verified'
+// (code confirmed) or 'pending' (created while verification was on but the
+// code was never confirmed — only possible via restore/manual data).
+// Anything without a 'pending' status — old records with a token, users
+// with rides, 'grandfathered' — counts as already accepted by هاشم/system.
+function isGrandfathered(u, rides) {
+  if (!u) return false;
+  if (u.verified || u.verificationStatus === 'verified') return true;
+  if (u.verificationStatus === 'pending') return false;
+  if (u.verificationStatus === 'grandfathered') return true;
+  if (u.token) return true;
+  return (rides || []).some(r => r.riderId === u.id || r.driverId === u.id);
+}
+// AUTH-HELPERS-END
 function cloudConfigured() {
   const s = db.settings;
   return !!(s.waPhoneNumberId && s.waAccessToken && s.waTemplateName);
@@ -782,8 +824,11 @@ const server = http.createServer(async (req, res) => {
       if (b.purpose === 'login' && b.role === 'driver' && !existingUser)
         return send(res, 404, { code: 'not_found',
           error: 'الرقم ده ما مسجل عندنا يا كابتن. لو أول مرة، اعمل حساب جديد وابعث طلب انضمام.' });
-      // Registration of an already-registered user: grandfathered, no code.
-      if (existingUser && b.purpose !== 'login')
+      // Registration of an already-registered, already-accepted user: no code.
+      // An account still pending verification DOES get a code, so the
+      // register tab can finish confirming it instead of bypassing the gate.
+      if (existingUser && b.purpose !== 'login'
+          && (existingUser.verified || isGrandfathered(existingUser, db.rides)))
         return send(res, 200, { enabled: true, existing: true });
       expireVerifications();
       const recent = db.verifications.filter(v => v.phone === phone && v.role === b.role
@@ -908,10 +953,7 @@ const server = http.createServer(async (req, res) => {
       if (p === '/api/admin/pricing') return send(res, 200, { pricing: adminPricingState() });
       if (p === '/api/admin/verifications' && req.method === 'GET') {
         expireVerifications();
-        const showAllVer = url.searchParams.get('all') === '1';
-        const list = db.verifications
-          .filter(v => showAllVer || (v.status === 'pending' && v.expiresAt > Date.now()))
-          .slice(-100).reverse()
+        const list = db.verifications.filter(v => url.searchParams.get('all') === '1' || (v.status === 'pending' && v.expiresAt > Date.now())).slice(-100).reverse()
           .map(v => ({ id: v.id, name: v.name, phone: v.phone, role: v.role, code: v.code,
             status: v.status, createdAt: v.createdAt,
             expiresInSec: Math.max(0, Math.round((v.expiresAt - Date.now()) / 1000)) }));
@@ -933,10 +975,10 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, { ok: true, status: v.status });
       }
       if (p === '/api/admin/rides') return send(res, 200, { rides: db.rides.slice(-200).reverse() });
-      if (p === '/api/admin/users') return send(res, 200, { users: db.users.map(u => u.role === 'driver' ? adminUser(u) : Object.assign(publicUser(u), { verified: !!u.verified, suspended: isSuspended(u), online: !!u.online, city: u.city || 'madani' })) });
+      if (p === '/api/admin/users') return send(res, 200, { users: db.users.map(u => u.role === 'driver' ? adminUser(u) : Object.assign(publicUser(u), { email: u.email || '', verified: !!u.verified, suspended: isSuspended(u), online: !!u.online, city: u.city || 'madani' })) });
       if (p === '/api/admin/drivers/live' && req.method === 'GET') {
-        const city = url.searchParams.get('city') || '';
-        return send(res, 200, { drivers: liveDrivers(city).map(u => liveDriverView(u, true)) });
+        return send(res, 200, { drivers: liveDrivers(url.searchParams.get('city') || '')
+          .map(u => liveDriverView(u, true)) });
       }
       if (p === '/api/admin/drivers' && req.method === 'GET') {
         return send(res, 200, { drivers: db.users.filter(u => u.role === 'driver').map(adminUser),
@@ -969,10 +1011,7 @@ const server = http.createServer(async (req, res) => {
       // Complaints — rider about captain / captain about rider.
       if (p === '/api/admin/complaints' && req.method === 'GET') {
         const rank = { open: 0, warned: 1, suspended: 2, resolved: 3, dismissed: 4 };
-        const showAllComp = url.searchParams.get('all') === '1';
-        const list = (db.complaints || [])
-          .filter(c => showAllComp || (c.status !== 'dismissed' && c.status !== 'resolved'))
-          .slice()
+        const list = (db.complaints || []).filter(c => url.searchParams.get('all') === '1' || !['dismissed', 'resolved'].includes(c.status)).slice()
           .sort((a, b) => ((rank[a.status] ?? 9) - (rank[b.status] ?? 9))
             || String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
           .slice(0, 200).map(c => {
@@ -1147,9 +1186,6 @@ const server = http.createServer(async (req, res) => {
           if (b[k] != null) { const v = Number(b[k]); if (Number.isFinite(v)) b[k] = Math.min(2, Math.max(0.5, v)); else delete b[k]; }
         });
         if (b.surgeDemandMax != null) { const v = Number(b.surgeDemandMax); if (Number.isFinite(v)) b.surgeDemandMax = Math.min(2, Math.max(1, v)); else delete b.surgeDemandMax; }
-        ['rickshawFlagfall','economyFlagfall','rickshawPerKm','economyPerKm'].forEach(k => {
-          if (b[k] != null) { const v = Math.round(Number(b[k])); if (Number.isFinite(v) && v >= 0 && v <= 200000) b[k] = v; else delete b[k]; }
-        });
         if (b.minDriverBalance != null) { const v = Math.round(Number(b.minDriverBalance)); if (Number.isFinite(v) && v >= 0) b.minDriverBalance = v; else delete b.minDriverBalance; }
         if (b.waitingFreeMinutes != null) { const v = Math.round(Number(b.waitingFreeMinutes)); if (Number.isFinite(v)) b.waitingFreeMinutes = Math.min(15, Math.max(0, v)); else delete b.waitingFreeMinutes; }
         if (b.waitingFeePerMinute != null) { const v = Math.round(Number(b.waitingFeePerMinute)); if (Number.isFinite(v)) b.waitingFeePerMinute = Math.min(5000, Math.max(0, v)); else delete b.waitingFeePerMinute; }
@@ -1186,10 +1222,42 @@ const server = http.createServer(async (req, res) => {
       return send(res, 404, { error: 'not found' });
     }
 
-    // Driver login («عندي حساب — تسجيل الدخول»): phone + WhatsApp code
-    // (when verification is on). Approved drivers enter directly; pending /
-    // rejected drivers get a token too so the app can show their status and
-    // let them edit/resubmit — the approval gate still blocks all work.
+      // Name+phone login (هاشم 2026-12-24): a returning user who already
+    // registered and was accepted (code confirmed once, or grandfathered)
+    // enters with name + phone only — NO code. Phone is normalized and the
+    // name must match the account (tolerant Arabic comparison).
+    if (p === '/api/auth/login' && req.method === 'POST') {
+      const b = await readBody(req);
+      if (!['rider', 'driver'].includes(b.role))
+        return send(res, 400, { error: 'role_required', message: 'اختار نوع الحساب الأول.' });
+      const phone = normalizePhone(b.phone);
+      if (!/^0\d{9}$/.test(phone))
+        return send(res, 400, { error: 'bad_phone',
+          message: 'رقم الهاتف ما صحيح، اكتبه بالشكل ده: 09xxxxxxxx' });
+      const u = db.users.find(x => x.phone === phone && x.role === b.role);
+      if (!u)
+        return send(res, 404, { error: 'not_registered', code: 'not_registered',
+          message: 'الرقم ده ما مسجل عندنا، اعمل حساب جديد الأول' });
+      if (!namesMatch(b.name, u.name))
+        return send(res, 403, { error: 'name_mismatch', code: 'name_mismatch',
+          message: 'الاسم ما مطابق للرقم المسجل عندنا. اتأكد من الاسم ورقم الهاتف زي ما سجلتهم أول مرة.' });
+      if (verificationOn() && !u.verified && !isGrandfathered(u, db.rides))
+        return send(res, 403, { error: 'verification_required', code: 'verification_required',
+          message: 'حسابك لسه ما اتأكدش بواتساب. كمّل تأكيد رقمك مرة واحدة من «إنشاء حساب» وبعدها هتدخل باسمك ورقمك بس.' });
+      if (u.role === 'driver') {
+        if (!Number.isFinite(u.balance)) u.balance = 0;
+        if (!['pending','approved','rejected'].includes(u.approvalStatus)) u.approvalStatus = 'pending';
+      }
+      // Keep the existing token so logging in again does not kick the
+      // user's other session; only mint one when there is none.
+      if (!u.token) u.token = crypto.randomBytes(24).toString('hex');
+      save();
+      return send(res, 200, { token: u.token,
+        user: u.role === 'driver' ? driverSelfView(u) : riderSelfView(u) });
+    }
+
+    // Legacy driver login («عندي حساب» in old app builds): phone + WhatsApp
+    // code when verification is on. New builds use /api/auth/login above.
     if (p === '/api/driver/login' && req.method === 'POST') {
       const b = await readBody(req);
       const phone = normalizePhone(b.phone);
@@ -1199,7 +1267,7 @@ const server = http.createServer(async (req, res) => {
       if (!u)
         return send(res, 404, { code: 'not_found',
           error: 'الرقم ده ما مسجل عندنا يا كابتن. لو أول مرة، اعمل حساب جديد وابعث طلب انضمام.' });
-      if (verificationOn()) {
+      if (verificationOn() && !isGrandfathered(u, db.rides)) {
         expireVerifications();
         const code = String(b.verificationCode || '');
         const used = db.verifications.slice().reverse().find(v =>
@@ -1220,25 +1288,47 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { token: u.token, user: driverSelfView(u) });
     }
 
-    // register (rider or driver). When WhatsApp verification is on, a NEW
-    // phone must present a confirmed, unused code before a token is issued.
-    // Already-registered users are grandfathered and keep working.
-    // A new driver application (application:true) must carry age, address,
-    // license number and plate; photos follow via /api/driver/photos.
+    // register (rider or driver) — official account creation (هاشم 2026-12-24):
+    // full name + email + phone + city; a NEW account confirms WhatsApp once
+    // when verification is on, after that name+phone login needs no code.
+    // Email is required for a NEW rider account and a NEW driver application;
+    // silent re-register of an existing account never breaks on email.
+    // A new driver application (application:true) must also carry age,
+    // address, license number and plate; photos follow via /api/driver/photos.
     if (p === '/api/auth/register' && req.method === 'POST') {
       const b = await readBody(req);
       if (!b.name || !b.phone || !['rider', 'driver'].includes(b.role))
         return send(res, 400, { error: 'name, phone, role (rider|driver) required' });
       b.phone = normalizePhone(b.phone);
+      if (!/^0\d{9}$/.test(b.phone))
+        return send(res, 400, { error: 'bad_phone',
+          message: 'رقم الهاتف ما صحيح، اكتبه بالشكل ده: 09xxxxxxxx' });
       let u = db.users.find(x => x.phone === b.phone && x.role === b.role);
+      const email = normalizeEmail(b.email);
+      const emailRequired = !u && (b.role === 'rider' || !!b.application);
+      if (emailRequired && !email)
+        return send(res, 400, { error: 'email_required', code: 'email_required',
+          message: 'اكتب بريدك الإلكتروني عشان نكمل إنشاء حسابك.' });
+      if (email && !validEmail(email))
+        return send(res, 400, { error: 'bad_email', code: 'bad_email',
+          message: 'البريد الإلكتروني ما صحيح، اكتبه بالشكل ده: name@example.com' });
+      if (email && db.users.some(x => x.role === b.role && x !== u
+          && normalizeEmail(x.email) === email))
+        return send(res, 409, { error: 'email_taken', code: 'email_taken',
+          message: 'البريد ده مسجل عندنا بحساب تاني. ادخل باسمك ورقمك، أو استخدم بريد تاني.' });
       let appFields = null;
       if (b.role === 'driver' && (b.application || b.age != null || b.address || b.licenseNumber)) {
         const cleaned = cleanApplication(b, !!b.application && !u);
         if (cleaned.error) return send(res, 400, { error: cleaned.error });
         appFields = cleaned.fields;
       }
+      // Verification gate: new accounts, and existing accounts still pending
+      // verification, must present a confirmed unused code when it is on.
+      // Already-accepted (verified/grandfathered) accounts are untouched.
       let usedVerification = null;
-      if (!u && verificationOn()) {
+      const needsVerification = verificationOn()
+        && (!u || (!u.verified && !isGrandfathered(u, db.rides)));
+      if (needsVerification) {
         expireVerifications();
         const code = String(b.verificationCode || '');
         usedVerification = db.verifications.slice().reverse().find(v =>
@@ -1247,14 +1337,20 @@ const server = http.createServer(async (req, res) => {
           && v.status === 'confirmed' && !v.usedAt
           && Date.now() - (v.decidedAtMs || v.createdAtMs) < 30 * 60 * 1000);
         if (!usedVerification)
-          return send(res, 403, { error: 'verification_required',
+          return send(res, 403, { error: 'verification_required', code: 'verification_required',
             message: 'لازم تأكد رقمك بواتساب الأول عشان تكمل التسجيل' });
       }
       if (!u) {
         u = { id: id(), role: b.role, name: b.name, phone: b.phone, createdAt: now(),
-              rating: 5.0, ratingCount: 0, online: false };
+              rating: 5.0, ratingCount: 0, online: false,
+              city: normCity(b.city),
+              // Accepted without a code only because verification was off:
+              // grandfathered forever, name+phone login must keep working.
+              verificationStatus: usedVerification ? 'verified' : 'grandfathered' };
         db.users.push(u);
       }
+      if (email) u.email = email;
+      if (b.city) u.city = normCity(b.city);
       if (b.role === 'driver') {
         if (!Number.isFinite(u.balance)) u.balance = 0;
         if (!['pending','approved','rejected'].includes(u.approvalStatus)) {
@@ -1265,7 +1361,6 @@ const server = http.createServer(async (req, res) => {
         if (b.vehicleClass) u.vehicleClass = b.vehicleClass === 'rickshaw' ? 'rickshaw' : 'economy';
         if (b.vehicle) u.vehicle = b.vehicle;
         if (b.plate) u.plate = b.plate;
-        if (b.city) u.city = normCity(b.city);
         if (appFields) {
           ['age','address','licenseNumber','plate','vehicle','vehicleModel','vehicleYear']
             .forEach(k => { if (appFields[k] !== null && appFields[k] !== '') u[k] = appFields[k]; });
@@ -1283,13 +1378,13 @@ const server = http.createServer(async (req, res) => {
       if (!u.token) u.token = crypto.randomBytes(24).toString('hex');
       save();
       return send(res, 200, { token: u.token,
-        user: b.role === 'driver' ? driverSelfView(u) : publicUser(u) });
+        user: b.role === 'driver' ? driverSelfView(u) : riderSelfView(u) });
     }
 
     const me = authUser(req);
     if (!me) return send(res, 401, { error: 'login required' });
     if (p === '/api/me')
-      return send(res, 200, { user: me.role === 'driver' ? driverSelfView(me) : publicUser(me) });
+      return send(res, 200, { user: me.role === 'driver' ? driverSelfView(me) : riderSelfView(me) });
     // Live captains for rider/driver maps: anonymized, fresh GPS only.
     if (p === '/api/drivers/live' && req.method === 'GET') {
       const city = url.searchParams.get('city') || '';
