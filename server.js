@@ -1063,6 +1063,10 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(p === '/privacy' ? PRIVACY_HTML : TERMS_HTML);
     }
+    // Rider wallet: coming soon (هاشم 2026-12-25) — no test top-up.
+    if ((p === '/api/wallet/topup' || p === '/api/wallet') && req.method === 'POST') {
+      return send(res, 410, { error: 'wallet_coming_soon', message: 'المحفظة جاية في الطريق 👜✨ قريبًا تقدر تشحن وتدفع من جوّه التطبيق، هسي الدفع كاش أو بنكك للكابتن' });
+    }
     if (p === '/api/health') return send(res, 200, { ok: true, app: 'nile-go', time: now() });
     if (p === '/api/pricing') return send(res, 200, { pricing: publicPricing(url.searchParams.get('city') || 'madani', { lat: url.searchParams.get('lat'), lng: url.searchParams.get('lng'), cls: url.searchParams.get('cls') }) });
     if (p === '/api/config') return send(res, 200, { pricing: publicPricing(url.searchParams.get('city') || 'madani', { lat: url.searchParams.get('lat'), lng: url.searchParams.get('lng'), cls: url.searchParams.get('cls') }), verification: verificationPublic(), waiting: { freeMinutes: db.settings.waitingFreeMinutes, feePerMinute: db.settings.waitingFeePerMinute } });
