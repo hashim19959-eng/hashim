@@ -404,6 +404,26 @@ function commissionFor(cls) { return cls === 'rickshaw' ? db.settings.commission
 // هاشم, he credits it in admin), 3% is deducted automatically on completion,
 // and insufficient balance blocks going online / accepting / countering.
 function driverBalance(u) { return u && Number.isFinite(u.balance) ? u.balance : 0; }
+// Balance safety (هاشم 2026-12-25): he typed 5 billion+ in the manual box
+// and the balance went astronomically negative with no way back. Cap any
+// single manual add/deduct, and give admin a set-exact-balance correction.
+const MAX_MANUAL_ADJUSTMENT = 10000000;      // 10 million SDG per manual move
+const SET_BALANCE_MIN = -1000000;
+const SET_BALANCE_MAX = 100000000;            // 100 million SDG ceiling
+function validateManualAdjustment(amount) {
+  if (!Number.isFinite(amount) || amount === 0)
+    return 'اكتب مبلغ الشحن أو الخصم بالجنيه';
+  if (Math.abs(amount) > MAX_MANUAL_ADJUSTMENT)
+    return 'المبلغ كبير شديد يا هاشم — أكبر إضافة أو خصم مرة واحدة 10,000,000 جنيه. لو عايز تصحح الرصيد كله استعمل «تصحيح الرصيد».';
+  return null;
+}
+function validateSetBalance(balance) {
+  if (!Number.isFinite(balance))
+    return 'اكتب الرصيد الصحيح بالجنيه يا هاشم';
+  if (balance < SET_BALANCE_MIN || balance > SET_BALANCE_MAX)
+    return 'الرصيد لازم يكون بين ‎-1,000,000 و 100,000,000 جنيه يا هاشم';
+  return null;
+}
 function addTransaction(driver, type, amount, note, rideId, topupRequestId) {
   driver.balance = driverBalance(driver) + amount;
   const tx = { id: id(), driverId: driver.id, driverName: driver.name || '', driverPhone: driver.phone || '',
@@ -444,6 +464,7 @@ function topupRequestView(r, includeScreenshot) {
   const view = {
     id: r.id, driverId: r.driverId, driverName: r.driverName || '',
     driverPhone: r.driverPhone || '', amount: r.amount,
+    senderName: r.senderName || '',
     reference: r.reference || '', status: r.status,
     adminNote: r.adminNote || '', createdAt: r.createdAt,
     decidedAt: r.decidedAt || null, transactionId: r.transactionId || null,
@@ -1348,7 +1369,8 @@ const server = http.createServer(async (req, res) => {
           const drv = db.users.find(u => u.id === r.driverId && u.role === 'driver');
           if (!drv) return send(res, 404, { error: 'السائق صاحب طلب الشحن ما موجود' });
           const tx = addTransaction(drv, 'topup', r.amount,
-            note || ('شحن بنكك — طلب ' + r.id + (r.reference ? ' — مرجع التحويل: ' + r.reference : '')),
+            note || ('شحن بنكك — من ' + (r.senderName || r.driverName || 'السائق') +
+              (r.reference ? ' — رقم العملية: ' + r.reference : '') + ' — طلب ' + r.id),
             null, r.id);
           r.status = 'approved'; r.adminNote = note; r.decidedAt = now();
           r.transactionId = tx.id;
@@ -1369,14 +1391,33 @@ const server = http.createServer(async (req, res) => {
         const list = db.transactions.filter(t => !did || t.driverId === did);
         return send(res, 200, { transactions: list.slice(-200).reverse() });
       }
+      const balSetMatch = p.match(/^\/api\/admin\/drivers\/([a-f0-9]+)\/balance\/set$/);
+      if (balSetMatch && req.method === 'POST') {
+        // «تصحيح الرصيد»: set the exact balance (audit-logged). This is how
+        // هاشم undoes a mistyped huge adjustment himself.
+        const drv = db.users.find(u => u.id === balSetMatch[1] && u.role === 'driver');
+        if (!drv) return send(res, 404, { error: 'السائق ده ما موجود' });
+        const b = await readBody(req);
+        const target = Math.round(Number(b.balance));
+        const bad = validateSetBalance(target);
+        if (bad) return send(res, 400, { error: bad });
+        const previous = driverBalance(drv);
+        const note = String(b.note || 'تصحيح الرصيد من الإدارة').slice(0, 300);
+        const tx = addTransaction(drv, 'correction', target - previous,
+          note + ' (كان ' + previous + ' وبقى ' + target + ')');
+        tx.previousBalance = previous; tx.newBalance = target;
+        save();
+        return send(res, 200, { driver: Object.assign(publicUser(drv), { balance: driverBalance(drv) }),
+          transaction: tx, wallet: walletView(drv), previousBalance: previous });
+      }
       const balMatch = p.match(/^\/api\/admin\/drivers\/([a-f0-9]+)\/balance$/);
       if (balMatch && req.method === 'POST') {
         const drv = db.users.find(u => u.id === balMatch[1] && u.role === 'driver');
         if (!drv) return send(res, 404, { error: 'السائق ده ما موجود' });
         const b = await readBody(req);
         const amount = Math.round(Number(b.amount));
-        if (!Number.isFinite(amount) || amount === 0)
-          return send(res, 400, { error: 'اكتب مبلغ الشحن أو الخصم بالجنيه' });
+        const bad = validateManualAdjustment(amount);
+        if (bad) return send(res, 400, { error: bad });
         const tx = addTransaction(drv, amount > 0 ? 'topup' : 'adjustment', amount,
           String(b.note || (amount > 0 ? 'شحن رصيد من الإدارة' : 'خصم من الإدارة')).slice(0, 300));
         save();
@@ -1798,14 +1839,20 @@ const server = http.createServer(async (req, res) => {
       if (!db.settings.bankakAccountNumber)
         return send(res, 409, { code: 'bankak_not_configured',
           error: 'الإدارة لسه ما كتبت رقم حساب بنكك. استنى شوية وحاول تاني يا كابتن.' });
+      const senderName = String(b.senderName || '').trim().slice(0, 80);
+      if (senderName.length < 2)
+        return send(res, 400, { error: 'اكتب اسمك زي ما هو في بنكك يا كابتن، عشان الإدارة تطابق التحويل.' });
+      const reference = String(b.reference || '').trim().slice(0, 120);
+      if (reference && db.topupRequests.some(r => r.reference === reference && r.status !== 'rejected'))
+        return send(res, 409, { code: 'duplicate_reference',
+          error: 'رقم العملية ده اتبعت قبل كده يا كابتن، ما تبعت نفس التحويل مرتين. لو دي عملية جديدة اتأكد من الرقم.' });
       const screenshot = String(b.screenshot || '');
       if (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(screenshot))
         return send(res, 400, { error: 'ارفع صورة التحويل من بنكك الأول يا كابتن عشان الإدارة تأكد الشحن.' });
       if (screenshot.length > PHOTO_MAX_CHARS)
         return send(res, 413, { error: 'صورة التحويل كبيرة شديد يا كابتن، ارفعها من جديد وهي هتتصغّر لوحدها.' });
       const r = { id: id(), driverId: me.id, driverName: me.name || '',
-        driverPhone: me.phone || '', amount, screenshot,
-        reference: String(b.reference || '').trim().slice(0, 120),
+        driverPhone: me.phone || '', amount, screenshot, senderName, reference,
         status: 'pending', adminNote: '', createdAt: now(),
         decidedAt: null, transactionId: null };
       db.topupRequests.push(r);
